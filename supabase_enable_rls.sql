@@ -52,6 +52,7 @@ DECLARE
         'data_penyiapan',
         'data_picking',
         'data_cek_fisik_pemusnahan',
+        'data_wms',
         'data_pemusnahan',
         'data_reco',
         'data_repack',

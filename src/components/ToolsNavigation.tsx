@@ -6,7 +6,8 @@ import {
   Truck,
   ClipboardCheck,
   Flame,
-  Package
+  Package,
+  Warehouse
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
@@ -17,7 +18,8 @@ export type ToolId =
   | 'menu-admk'
   | 'menu-d' 
   | 'menu-e'
-  | 'menu-g';
+  | 'menu-g'
+  | 'menu-wms';
 
 export interface ToolItem {
   id: ToolId;
@@ -160,6 +162,24 @@ export const TOOLS_LIST: ToolItem[] = [
       'Upload File Excel Massal Khusus Role Admin (Format Kolom Standar Logistik)',
       'Pencarian Cepat, Voice Search Speech-to-Text & Filter Kategori/SLoc/Status',
       'Export Laporan Excel (.xlsx) & Sinkronisasi Cloud Realtime'
+    ]
+  },
+  {
+    id: 'menu-wms',
+    title: 'WMS',
+    shortDesc: 'Manajemen Data WMS (Cek Fisik, Paste Excel, QR Scan SN/LPN & Pindah Massal)',
+    category: 'Operasional WMS',
+    icon: Warehouse,
+    isReady: true,
+    requiresAdmin: false,
+    colorBg: 'bg-cyan-50 text-cyan-600 border border-cyan-200/80',
+    colorBorder: 'border-cyan-200',
+    colorIcon: 'text-cyan-600',
+    plannedFeatures: [
+      'Struktur & role identik dengan modul Cek Fisik (Admin & Pelaksana, Hapus Massal khusus Admin)',
+      'Tambah WMS via Paste dari Excel, Form Manual & Upload Excel (.xlsx/.xls/.csv)',
+      'QR Code SN / LPN dengan deteksi anti double-scan & sinkronisasi status Realtime',
+      'Pindah Massal (Bulk Transfer) ke Inventory, Penyiapan, Cek Fisik & Pemusnahan'
     ]
   }
 ];

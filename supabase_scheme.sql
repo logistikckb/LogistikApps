@@ -396,6 +396,52 @@ CREATE TRIGGER set_data_cek_fisik_pemusnahan_updated_at
     EXECUTE FUNCTION public.handle_updated_at();
 
 -- ==============================================================================
+-- 7B. TABEL DATA_WMS (Transaksi WMS - Struktur & Role Sama dengan Cek Fisik Pemusnahan)
+-- ==============================================================================
+CREATE TABLE IF NOT EXISTS public.data_wms (
+    id_wms VARCHAR(100) PRIMARY KEY NOT NULL,
+    tujuan VARCHAR(255) DEFAULT 'WMS',
+    item_code VARCHAR(100) NOT NULL,
+    item_name VARCHAR(255) NOT NULL,
+    category VARCHAR(100) DEFAULT 'Finished Good',
+    location VARCHAR(100) DEFAULT 'WH-WMS-01',
+    location_type VARCHAR(50) DEFAULT 'Rack',
+    first_qty NUMERIC(12,2) DEFAULT 0,
+    last_qty NUMERIC(12,2) DEFAULT 0,
+    uom VARCHAR(50) DEFAULT 'CTN',
+    qty_convert NUMERIC(12,2) DEFAULT 0,
+    uom_convert VARCHAR(50) DEFAULT 'PCS',
+    lpn_serial_number VARCHAR(100),
+    batch VARCHAR(100),
+    vendor_batch VARCHAR(100),
+    sloc VARCHAR(50) DEFAULT 'SL01',
+    expired_date DATE,
+    destination_code VARCHAR(100) DEFAULT 'DST-WMS',
+    qc_code VARCHAR(50) DEFAULT 'QC-PASS',
+    user_tally VARCHAR(100) DEFAULT 'Tally WMS',
+    shelf_life VARCHAR(50) DEFAULT '24 Bulan',
+    source VARCHAR(100) DEFAULT 'WMS',
+    user_input VARCHAR(100) DEFAULT 'Operator',
+    tanggal_update TIMESTAMPTZ DEFAULT TIMEZONE('utc'::text, NOW()),
+    status TEXT DEFAULT 'Cek',
+    note TEXT,
+    created_at TIMESTAMPTZ DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL,
+    updated_at TIMESTAMPTZ DEFAULT TIMEZONE('utc'::text, NOW()) NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_data_wms_item_code ON public.data_wms(item_code);
+CREATE INDEX IF NOT EXISTS idx_data_wms_status ON public.data_wms(status);
+CREATE INDEX IF NOT EXISTS idx_data_wms_batch ON public.data_wms(batch);
+CREATE INDEX IF NOT EXISTS idx_data_wms_location ON public.data_wms(location);
+CREATE INDEX IF NOT EXISTS idx_data_wms_created_at ON public.data_wms(created_at DESC);
+
+DROP TRIGGER IF EXISTS set_data_wms_updated_at ON public.data_wms;
+CREATE TRIGGER set_data_wms_updated_at
+    BEFORE UPDATE ON public.data_wms
+    FOR EACH ROW
+    EXECUTE FUNCTION public.handle_updated_at();
+
+-- ==============================================================================
 -- 8. TABEL DATA_PEMUSNAHAN (Transaksi Pemusnahan / Scrap / Disposal Final)
 -- ==============================================================================
 CREATE TABLE IF NOT EXISTS public.data_pemusnahan (
@@ -585,6 +631,7 @@ ALTER TABLE public.incoming ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.data_penyiapan ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.data_picking ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.data_cek_fisik_pemusnahan ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.data_wms ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.data_pemusnahan ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.data_reco ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.data_repack ENABLE ROW LEVEL SECURITY;
@@ -607,7 +654,7 @@ DECLARE
     target_tables text[] := ARRAY[
         'users', 'broadcast', 'broadcasts', 'data_barang', 'data_distributor',
         'incoming', 'data_penyiapan', 'data_picking', 'data_cek_fisik_pemusnahan',
-        'data_pemusnahan', 'data_reco', 'data_repack', 'data_inventory'
+        'data_wms', 'data_pemusnahan', 'data_reco', 'data_repack', 'data_inventory'
     ];
 BEGIN
     FOREACH tbl IN ARRAY target_tables
@@ -651,6 +698,12 @@ BEGIN
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'data_picking') THEN
         ALTER PUBLICATION supabase_realtime ADD TABLE public.data_picking;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'data_cek_fisik_pemusnahan') THEN
+        ALTER PUBLICATION supabase_realtime ADD TABLE public.data_cek_fisik_pemusnahan;
+    END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'data_wms') THEN
+        ALTER PUBLICATION supabase_realtime ADD TABLE public.data_wms;
     END IF;
     IF NOT EXISTS (SELECT 1 FROM pg_publication_tables WHERE pubname = 'supabase_realtime' AND schemaname = 'public' AND tablename = 'data_pemusnahan') THEN
         ALTER PUBLICATION supabase_realtime ADD TABLE public.data_pemusnahan;

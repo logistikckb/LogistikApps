@@ -70,6 +70,7 @@ DECLARE
         'admk',
         'data_penyiapan',
         'data_cek_fisik_pemusnahan',
+        'data_wms',
         'data_pemusnahan',
         'data_inventory',
         'app_settings'

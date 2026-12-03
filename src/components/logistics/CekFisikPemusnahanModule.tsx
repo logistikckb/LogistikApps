@@ -190,17 +190,8 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
   const [qrCopied, setQrCopied] = useState<boolean>(false);
   const [qrModalWasAlreadyScanned, setQrModalWasAlreadyScanned] = useState<boolean>(false);
   const [qrModalPrevStatus, setQrModalPrevStatus] = useState<string>('Cek');
-  const [scannedLpnMap, setScannedLpnMap] = useState<Record<string, string>>(() => {
-    try {
-      const saved = localStorage.getItem('cek_fisik_qr_scanned_map_v1');
-      if (saved) {
-        const parsed = JSON.parse(saved);
-        if (parsed && typeof parsed === 'object') return parsed;
-      }
-    } catch {}
-    return {};
-  });
   const qrCopyTimeoutRef = useRef<number | null>(null);
+  const realtimeChannelRef = useRef<any>(null);
 
   // Autocomplete Master Barang
   const [barangSearchText, setBarangSearchText] = useState('');
@@ -319,13 +310,6 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
     };
   }, []);
 
-  // Persist scanned SN / LPN map to localStorage
-  useEffect(() => {
-    try {
-      localStorage.setItem('cek_fisik_qr_scanned_map_v1', JSON.stringify(scannedLpnMap));
-    } catch {}
-  }, [scannedLpnMap]);
-
   const handleCloseQrModal = useCallback(() => {
     setQrModalItem(null);
     setQrCopied(false);
@@ -438,7 +422,9 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
 
     if (isSupabaseConfigured) {
       const channel = supabase
-        .channel('cek_fisik_pemusnahan_realtime')
+        .channel('cek_fisik_pemusnahan_realtime', {
+          config: { broadcast: { self: false } }
+        })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'data_cek_fisik_pemusnahan' }, (payload) => {
           if (payload.eventType === 'INSERT') {
             const newItem = payload.new as CekFisikPemusnahanItem;
@@ -457,8 +443,26 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
             }
           }
         })
+        .on('broadcast', { event: 'status_sync' }, ({ payload }) => {
+          if (!payload || !Array.isArray(payload.ids) || !payload.status) return;
+          const idSet = new Set<string>(payload.ids);
+          const updatedAt = payload.updated_at || new Date().toISOString();
+          setCekFisikList(prev =>
+            prev.map(i =>
+              idSet.has(i.id_cek_fisik)
+                ? { ...i, status: payload.status, tanggal_update: updatedAt, updated_at: updatedAt }
+                : i
+            )
+          );
+        })
         .subscribe();
-      return () => { supabase.removeChannel(channel); };
+
+      realtimeChannelRef.current = channel;
+
+      return () => {
+        realtimeChannelRef.current = null;
+        supabase.removeChannel(channel);
+      };
     }
   }, [fetchMasterData, fetchCekFisikData]);
 
@@ -766,39 +770,53 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
     }
   };
 
-  // Direct Inline Status Update (Ada / Beda / Tidak)
+  // Direct Inline Status Update (Ada / Beda / Tidak) — synced to Supabase DB + Realtime Broadcast
   const handleUpdateStatusInline = useCallback(async (id: string, newStatus: string) => {
     const nowIso = new Date().toISOString();
     setCekFisikList(prev => prev.map(item => item.id_cek_fisik === id ? { ...item, status: newStatus, tanggal_update: nowIso, updated_at: nowIso } : item));
 
-    // Sinkronkan penanda scan jika status dikembalikan ke selain 'Ada'
-    if (newStatus !== 'Ada') {
-      setScannedLpnMap(prev => {
-        if (!prev[id]) return prev;
-        const next = { ...prev };
-        delete next[id];
-        return next;
-      });
-    }
-
     if (isSupabaseConfigured) {
       try {
-        await supabase
+        let { error } = await supabase
           .from('data_cek_fisik_pemusnahan')
           .update({ status: newStatus, tanggal_update: nowIso, updated_at: nowIso })
           .eq('id_cek_fisik', id);
-      } catch (e) {
+
+        if (error) {
+          const retry = await supabase
+            .from('data_cek_fisik_pemusnahan')
+            .update({ status: newStatus, updated_at: nowIso })
+            .eq('id_cek_fisik', id);
+          error = retry.error;
+        }
+
+        if (error) {
+          console.error('Error updating status inline:', error);
+          showToast('Gagal Sinkron Database', `Perubahan status belum tersimpan ke server: ${error.message}`, 'warning');
+          return;
+        }
+
+        // Kirim broadcast real-time agar perangkat lain langsung update tanpa perlu refresh
+        if (realtimeChannelRef.current) {
+          realtimeChannelRef.current.send({
+            type: 'broadcast',
+            event: 'status_sync',
+            payload: { ids: [id], status: newStatus, updated_at: nowIso }
+          });
+        }
+      } catch (e: any) {
         console.error('Error updating status inline:', e);
+        showToast('Gagal Sinkron Database', e?.message || 'Koneksi ke server bermasalah', 'warning');
       }
     }
-  }, []);
+  }, [showToast]);
 
   // Open QR Modal from SN / LPN cell: mark as scanned & automatically set status to 'Ada'
   const handleOpenQrModal = useCallback((item: CekFisikPemusnahanItem) => {
     const rawVal = item.lpn_serial_number?.trim();
     if (!rawVal || rawVal === '-') return;
 
-    const alreadyScanned = item.status === 'Ada' || Boolean(scannedLpnMap[item.id_cek_fisik]);
+    const alreadyScanned = item.status === 'Ada';
     const previousStatus = item.status === 'Beda' || item.status === 'Tidak' ? item.status : 'Cek';
 
     setQrCopied(false);
@@ -809,9 +827,6 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
 
     if (alreadyScanned) {
       setQrModalItem(item);
-      if (item.status !== 'Ada') {
-        handleUpdateStatusInline(item.id_cek_fisik, 'Ada');
-      }
       showToast(
         'Sudah Pernah Discan',
         `SN / LPN "${rawVal}" sudah berstatus Ada sebelumnya (cegah double scan)`,
@@ -820,8 +835,7 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
       return;
     }
 
-    // Tandai sudah discan dan ubah status menjadi 'Ada' secara otomatis
-    setScannedLpnMap(prev => ({ ...prev, [item.id_cek_fisik]: nowIso }));
+    // Tandai sudah discan dan ubah status menjadi 'Ada' secara otomatis di database & semua perangkat
     setQrModalItem({ ...item, status: 'Ada', tanggal_update: nowIso, updated_at: nowIso });
     handleUpdateStatusInline(item.id_cek_fisik, 'Ada');
     showToast(
@@ -829,7 +843,7 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
       `Status "${rawVal}" otomatis diperbarui menjadi Ada`,
       'success'
     );
-  }, [scannedLpnMap, handleUpdateStatusInline, showToast]);
+  }, [handleUpdateStatusInline, showToast]);
 
   // Revert / Cancel scan mark directly from QR modal
   const handleRevertQrScan = useCallback(() => {
@@ -864,27 +878,21 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
       return item;
     }));
 
-    if (bulkStatusInput !== 'Ada') {
-      setScannedLpnMap(prev => {
-        const next = { ...prev };
-        let changed = false;
-        selectedIds.forEach(id => {
-          if (next[id]) {
-            delete next[id];
-            changed = true;
-          }
-        });
-        return changed ? next : prev;
-      });
-    }
-
     if (isSupabaseConfigured) {
       try {
         const { error } = await supabase
           .from('data_cek_fisik_pemusnahan')
           .update({ status: bulkStatusInput, tanggal_update: nowIso, updated_at: nowIso })
           .in('id_cek_fisik', selectedIds);
-        if (error) console.error('Error updating bulk status in Supabase:', error);
+        if (error) {
+          console.error('Error updating bulk status in Supabase:', error);
+        } else if (realtimeChannelRef.current) {
+          realtimeChannelRef.current.send({
+            type: 'broadcast',
+            event: 'status_sync',
+            payload: { ids: selectedIds, status: bulkStatusInput, updated_at: nowIso }
+          });
+        }
       } catch (e) {
         console.error('Supabase bulk status error:', e);
       }
@@ -2532,7 +2540,7 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
               ) : (
                 paginatedList.map((item) => {
                   const isSelected = selectedIds.includes(item.id_cek_fisik);
-                  const isScanned = item.status === 'Ada' || Boolean(scannedLpnMap[item.id_cek_fisik]);
+                  const isScanned = item.status === 'Ada';
 
                   return (
                     <tr

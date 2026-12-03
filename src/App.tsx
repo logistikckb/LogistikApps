@@ -25,6 +25,7 @@ import { AdmkModule } from './components/logistics/AdmkModule';
 import { PenyiapanModule } from './components/logistics/PenyiapanModule';
 import { PemusnahanModule } from './components/logistics/PemusnahanModule';
 import { InventoryModule } from './components/logistics/InventoryModule';
+import { WmsModule } from './components/logistics/WmsModule';
 import { supabase, isSupabaseConfigured } from './supabase';
 
 // Dialogs - Direct imports
@@ -55,6 +56,7 @@ export default function App() {
       'inventory_cache_v1',
       'pemusnahan_cache_v1',
       'cek_fisik_pemusnahan_cache_v1',
+      'wms_cache_v1',
       'ckb_app_setting_hidden_menu_ids',
       'LOGISTIK_MONITORING_SAMPLE_CACHE',
       'ckb_app_setting_monitoring_sample_items'
@@ -313,6 +315,8 @@ export default function App() {
                       onNavigateToPenyiapan={() => handleOpenTool('menu-d')}
                       onNavigateToPemusnahan={() => handleOpenTool('menu-e')}
                     />
+                  ) : activeToolId === 'menu-wms' ? (
+                    <WmsModule />
                   ) : null}
                 </div>
 
