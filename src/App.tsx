@@ -349,7 +349,7 @@ export default function App() {
                       <div className="bg-slate-50 p-2.5 rounded-xl border border-slate-200/80">
                         <span className="font-bold text-slate-800 block mb-0.5">3. Masa Simpan (Shelf Life)</span>
                         <p className="leading-relaxed m-0 text-[11px] text-slate-600">
-                          Default 3 tahun, Paper 5 tahun, Olive Oil 4 tahun, Samantha/Keset 2 tahun, Pia 1 tahun, Abstract non-expired.
+                          Default 3 tahun, Paper 5 tahun, Olive Oil 4 tahun, Samantha/Keset/Sasha SHM 2 tahun, Pia 1 tahun, Abstract non-expired.
                         </p>
                       </div>
                     </div>

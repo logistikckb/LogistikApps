@@ -39,11 +39,11 @@ export function edComputeExpiredRow(
   if (strip > 0) batchUnix = rawB.slice(0, rawB.length - strip);
 
   // 2. Tentukan Masa Simpan (ED) berdasarkan kata kunci pada Nama Barang
-  const d = String(description || '').toUpperCase();
+  const d = String(description || '').toUpperCase().replace(/\s+/g, ' ');
   let lamaEdTahun = 3; // Default 3 Tahun
   if (d.includes('PAPER')) lamaEdTahun = 5;
   else if (d.includes('OLIVE') && d.includes('OIL')) lamaEdTahun = 4;
-  else if (d.includes('Q-LIFE') || d.includes('KESET') || (d.includes('SAMANT') && d.includes('20'))) lamaEdTahun = 2;
+  else if (d.includes('Q-LIFE') || d.includes('KESET') || d.includes('SASHA SHM') || (d.includes('SAMANT') && d.includes('20'))) lamaEdTahun = 2;
   else if (d.includes('PIA')) lamaEdTahun = 1;
 
   const isAbstract = d.includes('ABSTRAC');
