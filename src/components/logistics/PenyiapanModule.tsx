@@ -2304,12 +2304,8 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
     showToast('Download Selesai', `File Laporan_Data_Penyiapan_${dateStr}.xlsx berhasil diunduh!`, 'success');
   };
 
-  // Open Excel Modal (Check Admin Role)
+  // Open Excel Modal (Tersedia untuk semua role seperti modul Pemusnahan)
   const handleOpenExcelModal = () => {
-    if (!isSuperAdmin) {
-      showToast('Akses Dibatasi', 'Hanya pengguna dengan Role Admin yang diizinkan mengupload file Excel.', 'warning');
-      return;
-    }
     setParsedExcelRows([]);
     setExcelFileName('');
     setShowExcelModal(true);
@@ -3437,23 +3433,14 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
             <span>Tambah Data</span>
           </button>
 
-          {/* Upload Excel Button (Admin role privileged) */}
+          {/* Upload Excel Button (Semua role seperti modul Pemusnahan) */}
           <button
             onClick={handleOpenExcelModal}
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-black transition-all cursor-pointer ${
-              isSuperAdmin
-                ? 'bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white shadow-2xs hover:shadow-xs'
-                : 'bg-slate-100 hover:bg-slate-200 text-slate-600 border border-slate-300'
-            }`}
-            title={isSuperAdmin ? 'Upload Data Excel (data_penyiapan)' : 'Upload Excel Khusus Admin'}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 active:bg-emerald-800 text-white text-xs font-black shadow-2xs hover:shadow-xs transition-all cursor-pointer"
+            title="Upload Data Excel (data_penyiapan)"
           >
             <Upload size={13} />
             <span>Upload Excel</span>
-            {isSuperAdmin && (
-              <span className="px-1 py-0.2 rounded bg-emerald-800 text-[8px] font-extrabold uppercase text-white">
-                Admin
-              </span>
-            )}
           </button>
 
           {/* Download Template Excel */}
@@ -4217,7 +4204,7 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
                       <p className="text-[11px] text-slate-400 max-w-md m-0">
                         {searchQuery || locationFilter
                           ? 'Tidak ditemukan data yang cocok dengan kriteria pencarian.'
-                          : 'Klik tombol "Tambah Data" atau "Upload Excel" (Admin) untuk mengisi data penyiapan.'}
+                          : 'Klik tombol "Tambah Data" atau "Upload Excel" untuk mengisi data penyiapan.'}
                       </p>
                     </div>
                   </td>

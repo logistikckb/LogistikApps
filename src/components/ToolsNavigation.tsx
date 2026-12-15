@@ -122,7 +122,7 @@ export const TOOLS_LIST: ToolItem[] = [
     colorIcon: 'text-sky-600',
     plannedFeatures: [
       'Manajemen Data Penyiapan Outbound',
-      'Upload File Excel Massal Khusus Role Admin (20 Kolom Standar Logistik)',
+      'Upload File Excel Massal Semua Role (20 Kolom Standar Logistik, Hapus Khusus Admin)',
       'Pencarian Cepat, Voice Search Speech-to-Text & Filter Kategori/SLoc/QC',
       'Export Laporan Excel (.xlsx) & Sinkronisasi Cloud Realtime'
     ]
@@ -178,7 +178,7 @@ export const TOOLS_LIST: ToolItem[] = [
     plannedFeatures: [
       'Struktur & role identik dengan modul Cek Fisik (Admin & Pelaksana, Hapus Massal khusus Admin)',
       'Tambah WMS via Paste dari Excel, Form Manual & Upload Excel (.xlsx/.xls/.csv)',
-      'QR Code SN / LPN dengan deteksi anti double-scan & sinkronisasi status Realtime',
+      'Scan SN / LPN (Kamera, Gambar & Barcode) Otomatis Cari Item & Ubah Status ke Ada',
       'Pindah Massal (Bulk Transfer) ke Inventory, Penyiapan, Cek Fisik & Pemusnahan'
     ]
   }

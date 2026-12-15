@@ -31,7 +31,8 @@ import {
   Trash2,
   ClipboardPaste,
   Database,
-  Code
+  Code,
+  ScanLine
 } from 'lucide-react';
 import QRCode from 'qrcode';
 import {
@@ -45,6 +46,7 @@ import { useAuth } from '../../context/AuthContext';
 import { useNotification } from '../../context/NotificationContext';
 import { WmsItem, DataBarang } from '../../types';
 import { getEdIsoDateString, normalizeToIsoDate, matchesRakLocation, isRakSearchQuery } from '../../utils/logisticsCalculations';
+import { WmsLpnScannerModal, WmsLpnScanOutcome } from './wms/WmsLpnScannerModal';
 
 const WMS_SCHEMA_SQL = `-- ==============================================================================
 -- LOGISTIK PORTAL - SKRIP SQL EDITOR KHUSUS TABEL DATABASE MENU WMS (public.data_wms)
@@ -483,6 +485,7 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     percentage: number;
   }>({ isDeleting: false, current: 0, total: 0, percentage: 0 });
   const [showExcelModal, setShowExcelModal] = useState(false);
+  const [showLpnScannerModal, setShowLpnScannerModal] = useState(false);
 
   // Selected & Form Data
   const [selectedItem, setSelectedItem] = useState<WmsItem | null>(null);
@@ -1382,6 +1385,107 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
       'info'
     );
   }, [qrModalItem, qrModalWasAlreadyScanned, qrModalPrevStatus, handleUpdateStatusInline, showToast]);
+
+  // Scan LPN from Camera / Barcode Pistol / Image -> Find LPN items & automatically set status to 'Ada'
+  const handleScanMatchedLpn = useCallback(
+    async (rawText: string, matchedItems: WmsItem[]): Promise<WmsLpnScanOutcome> => {
+      const displayQuery = matchedItems[0]?.lpn_serial_number?.trim() || rawText.trim();
+
+      if (matchedItems.length === 0) {
+        showToast('LPN Tidak Ditemukan', `SN / LPN "${rawText.trim()}" tidak ditemukan di daftar WMS.`, 'warning');
+        return {
+          updatedCount: 0,
+          alreadyAdaCount: 0,
+          updatedIds: [],
+          matchedItems: [],
+          query: rawText.trim()
+        };
+      }
+
+      const itemsToUpdate = matchedItems.filter(item => item.status !== 'Ada');
+      const alreadyAdaCount = matchedItems.length - itemsToUpdate.length;
+
+      if (itemsToUpdate.length === 0) {
+        showToast(
+          'Sudah Pernah Discan',
+          `SN / LPN "${displayQuery}" sudah berstatus Ada (${alreadyAdaCount} item).`,
+          'warning'
+        );
+        return {
+          updatedCount: 0,
+          alreadyAdaCount,
+          updatedIds: [],
+          matchedItems,
+          query: displayQuery
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      const operatorName = currentUser?.nama || 'Operator';
+      const idsToUpdate = itemsToUpdate.map(item => item.id_wms);
+      const idSet = new Set(idsToUpdate);
+
+      setWmsList(prev =>
+        prev.map(item =>
+          idSet.has(item.id_wms)
+            ? { ...item, status: 'Ada', tanggal_update: nowIso, updated_at: nowIso, user_input: operatorName }
+            : item
+        )
+      );
+
+      if (isSupabaseConfigured) {
+        try {
+          let { error } = await supabase
+            .from('data_wms')
+            .update({ status: 'Ada', tanggal_update: nowIso, updated_at: nowIso, user_input: operatorName })
+            .in('id_wms', idsToUpdate);
+
+          if (error) {
+            const retry = await supabase
+              .from('data_wms')
+              .update({ status: 'Ada', updated_at: nowIso })
+              .in('id_wms', idsToUpdate);
+            error = retry.error;
+          }
+
+          if (error) {
+            console.error('Error updating scanned LPN status:', error);
+            showToast('Gagal Sinkron Database', `Status lokal diubah ke Ada, namun gagal simpan ke server: ${error.message}`, 'warning');
+          } else if (realtimeChannelRef.current) {
+            realtimeChannelRef.current.send({
+              type: 'broadcast',
+              event: 'status_sync',
+              payload: { ids: idsToUpdate, status: 'Ada', updated_at: nowIso }
+            });
+          }
+        } catch (err: any) {
+          console.error('Error syncing scanned LPN:', err);
+          showToast('Gagal Sinkron Database', err?.message || 'Koneksi ke server bermasalah', 'warning');
+        }
+      }
+
+      const updatedMatchedItems = matchedItems.map(item =>
+        idSet.has(item.id_wms)
+          ? { ...item, status: 'Ada', tanggal_update: nowIso, updated_at: nowIso, user_input: operatorName }
+          : item
+      );
+
+      showToast(
+        'Scan LPN Berhasil',
+        `${itemsToUpdate.length} item LPN "${displayQuery}" otomatis diubah ke status Ada`,
+        'success'
+      );
+
+      return {
+        updatedCount: itemsToUpdate.length,
+        alreadyAdaCount,
+        updatedIds: idsToUpdate,
+        matchedItems: updatedMatchedItems,
+        query: displayQuery
+      };
+    },
+    [currentUser?.nama, showToast]
+  );
 
   // Helper: Verified Chunked Delete ke Supabase (.select('id_wms') agar mendeteksi penolakan RLS / trigger diam-diam) + Broadcast delete_sync
   const deleteWmsRowsFromSupabase = useCallback(
@@ -2979,6 +3083,17 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
             <span>Manual Form</span>
           </button>
 
+          {/* Scan LPN (Kamera / Barcode Pistol -> Otomatis Ubah Status ke Ada) */}
+          <button
+            type="button"
+            onClick={() => setShowLpnScannerModal(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-black shadow-2xs transition-all cursor-pointer whitespace-nowrap shrink-0"
+            title="Scan QR / Barcode SN/LPN untuk cari item dan otomatis ubah status ke Ada"
+          >
+            <ScanLine size={14} className="text-cyan-400" />
+            <span>Scan LPN</span>
+          </button>
+
           {/* Tombol Pindah Massal (Bulk Transfer) */}
           <button
             onClick={() => {
@@ -3101,7 +3216,7 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
                 setSearchQuery(e.target.value);
                 setCurrentPage(1);
               }}
-              placeholder="Cari SKU, Nama Barang, Batch, Lokasi, Status, Note, Tujuan..."
+              placeholder="Cari SN/LPN, SKU, Nama Barang, Batch, Lokasi, Status, Note, Tujuan..."
               className="w-full pl-8 pr-10 py-1.5 rounded-lg border border-slate-200 bg-slate-50 text-xs focus:bg-white focus:outline-none focus:ring-1.5 focus:ring-cyan-500 font-medium"
             />
             {searchQuery && (
@@ -3114,6 +3229,17 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
               </button>
             )}
           </div>
+
+          {/* Mobile / Quick Scan LPN Trigger */}
+          <button
+            type="button"
+            onClick={() => setShowLpnScannerModal(true)}
+            className="inline-flex lg:hidden items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-black shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            title="Scan QR / Barcode SN/LPN otomatis set Ada"
+          >
+            <ScanLine size={14} className="text-cyan-400" />
+            <span>Scan LPN</span>
+          </button>
 
           {/* Searchable Location Filter */}
           <div className="relative min-w-[140px] sm:w-44">
@@ -5293,6 +5419,19 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
           </div>,
           document.body
         )}
+
+      {/* MODAL PEMINDAI LPN WMS (Kamera, Gambar & Barcode Pistol -> Otomatis Set Status Ada) */}
+      <WmsLpnScannerModal
+        isOpen={showLpnScannerModal}
+        onClose={() => setShowLpnScannerModal(false)}
+        wmsList={wmsList}
+        onScanMatchedLpn={handleScanMatchedLpn}
+        onApplySearchFilter={q => {
+          setSearchQuery(q);
+          setCurrentPage(1);
+        }}
+        onOpenDetail={handleOpenDetailModal}
+      />
     </div>
   );
 }
