@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useRef, useCallback, useDeferredValue, startTransition } from 'react';
 import { createPortal } from 'react-dom';
 import * as XLSX from 'xlsx';
 import {
@@ -37,7 +37,6 @@ import QRCode from 'qrcode';
 import {
   supabase,
   isSupabaseConfigured,
-  fetchAllRowsFromSupabase,
   getCachedMasterBarangSync,
   getSharedMasterBarang,
   SUPABASE_TABLE_COLUMNS
@@ -198,6 +197,212 @@ export const BULK_DESTINATIONS_WMS: WmsBulkDestinationOption[] = [
   }
 ];
 
+const WMS_ROWS_PER_PAGE_KEY = 'wms_rows_per_page';
+const WMS_FIRST_BATCH_SIZE = 250;
+const WMS_BG_BATCH_SIZE = 1000;
+const WMS_MEMORY_CACHE_TTL_MS = 2 * 60 * 1000;
+const WMS_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+let memoryWmsCache: WmsItem[] | null = null;
+let memoryWmsCacheTimestamp = 0;
+
+interface WmsTableRowProps {
+  item: WmsItem;
+  isSelected: boolean;
+  showLocationColumn: boolean;
+  showLpnColumn: boolean;
+  onToggleSelect: (id: string) => void;
+  onUpdateStatus: (id: string, newStatus: string) => void;
+  onLocationDoubleClick: (loc: string | undefined | null) => void;
+  onOpenQrModal: (item: WmsItem) => void;
+  onOpenDetail: (item: WmsItem) => void;
+  onOpenEdit: (item: WmsItem) => void;
+  onOpenDelete: (item: WmsItem) => void;
+}
+
+const WmsTableRow = React.memo(function WmsTableRow({
+  item,
+  isSelected,
+  showLocationColumn,
+  showLpnColumn,
+  onToggleSelect,
+  onUpdateStatus,
+  onLocationDoubleClick,
+  onOpenQrModal,
+  onOpenDetail,
+  onOpenEdit,
+  onOpenDelete
+}: WmsTableRowProps) {
+  const isScanned = item.status === 'Ada';
+  const normalizedStatus =
+    item.status === 'Ada'
+      ? 'Ada'
+      : item.status === 'Beda'
+      ? 'Beda'
+      : item.status === 'Tidak'
+      ? 'Tidak'
+      : 'Cek';
+  const lpnTrimmed = item.lpn_serial_number?.trim() || '';
+  const hasLpn = Boolean(lpnTrimmed && lpnTrimmed !== '-');
+
+  return (
+    <tr
+      className={`transition-colors ${
+        isSelected
+          ? 'bg-cyan-50/40 hover:bg-cyan-50/60'
+          : isScanned
+          ? 'bg-emerald-50/35 hover:bg-emerald-50/60'
+          : 'hover:bg-slate-50/80'
+      }`}
+    >
+      {/* Checkbox */}
+      <td className="px-2 py-1 text-center">
+        <input
+          type="checkbox"
+          checked={isSelected}
+          onChange={() => onToggleSelect(item.id_wms)}
+          className="rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer"
+        />
+      </td>
+
+      {/* 1. STATUS (Dropdown: Cek, Ada, Beda, Tidak) */}
+      <td className="px-2.5 py-1 whitespace-nowrap">
+        <select
+          value={normalizedStatus}
+          onChange={e => onUpdateStatus(item.id_wms, e.target.value)}
+          className={`px-2 py-0.5 rounded text-xs font-bold border transition-colors cursor-pointer focus:outline-none focus:ring-1.5 focus:ring-cyan-500 shadow-2xs ${
+            normalizedStatus === 'Ada'
+              ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
+              : normalizedStatus === 'Beda'
+              ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+              : normalizedStatus === 'Tidak'
+              ? 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
+              : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
+          }`}
+        >
+          <option value="Cek">Cek</option>
+          <option value="Ada">Ada</option>
+          <option value="Beda">Beda</option>
+          <option value="Tidak">Tidak</option>
+        </select>
+      </td>
+
+      {/* 2. LOCATION (Double-click to filter) */}
+      {showLocationColumn && (
+        <td
+          onDoubleClick={() => onLocationDoubleClick(item.location)}
+          className="px-2.5 py-1 text-slate-700 whitespace-nowrap font-medium cursor-pointer hover:bg-cyan-50/80 hover:text-cyan-800 hover:font-bold transition-colors select-none group/loc"
+          title="Double-klik untuk filter otomatis lokasi ini"
+        >
+          <div className="inline-flex items-center gap-1">
+            <MapPin size={11} className="text-slate-400 group-hover/loc:text-cyan-600 transition-colors" />
+            <span>{item.location || '-'}</span>
+          </div>
+        </td>
+      )}
+
+      {/* 3. ITEM NAME */}
+      <td className="px-2.5 py-1 text-slate-900 font-semibold max-w-xs truncate" title={item.item_name}>
+        {item.item_name}
+      </td>
+
+      {/* 4. LAST QTY */}
+      <td className="px-2.5 py-1 text-right font-mono tabular-nums font-bold text-cyan-700 whitespace-nowrap">
+        {item.last_qty ?? 0}
+      </td>
+
+      {/* 5. QTY CONVERT */}
+      <td className="px-2.5 py-1 text-right font-mono tabular-nums font-bold text-slate-700 whitespace-nowrap">
+        {item.qty_convert ?? 0}{' '}
+        <span className="text-[10px] font-normal text-slate-500">{item.uom_convert || 'PCS'}</span>
+      </td>
+
+      {/* SN / LPN (Klik untuk tampilkan QR Code & tandai Sudah Scan -> Status Ada) */}
+      {showLpnColumn && (
+        <td className="px-2.5 py-1 font-mono text-slate-700 whitespace-nowrap">
+          {hasLpn ? (
+            <button
+              type="button"
+              onClick={e => {
+                e.stopPropagation();
+                onOpenQrModal(item);
+              }}
+              title={
+                isScanned
+                  ? `Sudah discan (Status: Ada) — Klik untuk lihat ulang QR Code: ${lpnTrimmed}`
+                  : `Belum discan — Klik untuk tampilkan QR Code & ubah status ke Ada: ${lpnTrimmed}`
+              }
+              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
+                isScanned
+                  ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300 focus-visible:ring-emerald-500'
+                  : 'bg-slate-100 hover:bg-cyan-50 text-slate-800 hover:text-cyan-800 border-slate-200 hover:border-cyan-300 focus-visible:ring-cyan-500'
+              }`}
+            >
+              {isScanned ? (
+                <CheckCircle2 size={12} className="text-emerald-600 shrink-0" />
+              ) : (
+                <QrCode size={12} className="text-slate-500 shrink-0" />
+              )}
+              <span>{lpnTrimmed}</span>
+              {isScanned && (
+                <span className="font-sans text-[10px] font-bold text-emerald-700 pl-1.5 ml-0.5 border-l border-emerald-300">
+                  Sudah Scan
+                </span>
+              )}
+            </button>
+          ) : (
+            <span className="text-slate-400">-</span>
+          )}
+        </td>
+      )}
+
+      {/* 6. BATCH */}
+      <td className="px-2.5 py-1 font-mono tabular-nums text-slate-700 whitespace-nowrap">{item.batch || '-'}</td>
+
+      {/* 7. EXPIRED DATE */}
+      <td className="px-2.5 py-1 font-mono tabular-nums text-slate-600 whitespace-nowrap">{item.expired_date || '-'}</td>
+
+      {/* 8. NOTE */}
+      <td className="px-2.5 py-1 text-slate-600 max-w-xs truncate" title={item.note || '-'}>
+        {item.note || '-'}
+      </td>
+
+      {/* 9. TUJUAN */}
+      <td className="px-2.5 py-1 text-slate-600 whitespace-nowrap">{item.tujuan || 'WMS'}</td>
+
+      {/* AKSI */}
+      <td className="px-2 py-1 text-center whitespace-nowrap">
+        <div className="flex items-center justify-center gap-1">
+          <button
+            type="button"
+            onClick={() => onOpenDetail(item)}
+            className="p-1 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded transition-colors cursor-pointer"
+            title="Detail"
+          >
+            <Eye size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenEdit(item)}
+            className="p-1 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded transition-colors cursor-pointer"
+            title="Edit"
+          >
+            <Edit2 size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={() => onOpenDelete(item)}
+            className="p-1 text-red-600 hover:text-red-800 hover:bg-red-50 rounded transition-colors cursor-pointer"
+            title="Hapus Data WMS"
+          >
+            <Trash2 size={13} />
+          </button>
+        </div>
+      </td>
+    </tr>
+  );
+});
+
 interface WmsModuleProps {
   onDataTransferred?: () => void;
 }
@@ -207,20 +412,24 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
   const { showToast, showConfirm } = useNotification();
   const isSuperAdmin = isAdmin || currentUser?.role === 'Admin';
 
-  // Primary Data State
-  const [wmsList, setWmsList] = useState<WmsItem[]>([]);
-  const [barangList, setBarangList] = useState<DataBarang[]>([]);
-  const [isLoading, setIsLoading] = useState(true);
+  // Primary Data State (Restore instant from in-memory session cache if available)
+  const [wmsList, setWmsList] = useState<WmsItem[]>(() => memoryWmsCache ?? []);
+  const [barangList, setBarangList] = useState<DataBarang[]>(() => getCachedMasterBarangSync<DataBarang>());
+  const [isLoading, setIsLoading] = useState(() => !(memoryWmsCache && memoryWmsCache.length > 0));
+  const [isBackgroundSyncing, setIsBackgroundSyncing] = useState(false);
   const [isRefreshing, setIsRefreshing] = useState(false);
   const [lastSupabaseError, setLastSupabaseError] = useState<string | null>(null);
   const [showSqlModal, setShowSqlModal] = useState(false);
   const [sqlCopied, setSqlCopied] = useState(false);
+  const fetchRunIdRef = useRef(0);
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('ALL');
   const [tujuanFilter, setTujuanFilter] = useState<string>('ALL');
   const [locationFilter, setLocationFilter] = useState<string>('');
+  const deferredSearchQuery = useDeferredValue(searchQuery);
+  const deferredLocationFilter = useDeferredValue(locationFilter);
   const [showLocationColumn, setShowLocationColumn] = useState<boolean>(true);
   const [showLpnColumn, setShowLpnColumn] = useState<boolean>(true);
   const locationInputRef = useRef<HTMLInputElement>(null);
@@ -241,9 +450,16 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
   const [bulkStatusInput, setBulkStatusInput] = useState<string>('Cek');
   const [isUpdatingBulkStatus, setIsUpdatingBulkStatus] = useState(false);
 
-  // Pagination & Display
+  // Pagination & Display (Default 50 rows for fast rendering on older devices, persisted per device)
   const [currentPage, setCurrentPage] = useState(1);
-  const [rowsPerPage, setRowsPerPage] = useState<number | 'ALL'>('ALL');
+  const [rowsPerPage, setRowsPerPage] = useState<number | 'ALL'>(() => {
+    try {
+      const saved = localStorage.getItem(WMS_ROWS_PER_PAGE_KEY);
+      if (saved === 'ALL') return 'ALL';
+      if (saved && !isNaN(Number(saved)) && Number(saved) > 0) return Number(saved);
+    } catch {}
+    return 50;
+  });
 
   // Modals
   const [showFormModal, setShowFormModal] = useState(false);
@@ -450,7 +666,22 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     return getCachedMasterBarangSync<DataBarang>();
   }, []);
 
-  // Fetch Master Data Barang
+  // Sync in-memory session cache whenever wmsList changes
+  useEffect(() => {
+    if (wmsList.length > 0) {
+      memoryWmsCache = wmsList;
+      memoryWmsCacheTimestamp = Date.now();
+    }
+  }, [wmsList]);
+
+  // Persist rowsPerPage preference per device
+  useEffect(() => {
+    try {
+      localStorage.setItem(WMS_ROWS_PER_PAGE_KEY, String(rowsPerPage));
+    } catch {}
+  }, [rowsPerPage]);
+
+  // Fetch Master Data Barang (only when idle or when user opens form/import)
   const fetchMasterData = useCallback(async () => {
     const local = loadMasterBarangLocally();
     if (local.length > 0) setBarangList(local);
@@ -465,24 +696,126 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     }
   }, [loadMasterBarangLocally]);
 
-  // Fetch data_wms from Supabase
-  const fetchWmsData = useCallback(async () => {
-    setIsLoading(true);
+  // Progressive Two-Stage Fetch from Supabase data_wms:
+  // Stage 1 loads initial batch quickly so table renders immediately on old devices;
+  // Stage 2 streams remaining rows in background via startTransition.
+  const fetchWmsData = useCallback(async (options?: { forceFresh?: boolean }) => {
+    const runId = ++fetchRunIdRef.current;
+    const hasWarmCache = Boolean(memoryWmsCache && memoryWmsCache.length > 0);
+    const cacheIsFresh = hasWarmCache && Date.now() - memoryWmsCacheTimestamp < WMS_MEMORY_CACHE_TTL_MS;
+
+    if (hasWarmCache && !options?.forceFresh) {
+      setIsLoading(false);
+      if (cacheIsFresh) {
+        setIsBackgroundSyncing(true);
+      }
+    } else if (!hasWarmCache) {
+      setIsLoading(true);
+    }
     setLastSupabaseError(null);
+
     if (!isSupabaseConfigured) {
       setIsLoading(false);
+      setIsRefreshing(false);
+      setIsBackgroundSyncing(false);
       return;
     }
+
     try {
-      const data = await fetchAllRowsFromSupabase<WmsItem>('data_wms', {
-        orderBy: 'created_at',
-        ascending: false,
-        selectCols: SUPABASE_TABLE_COLUMNS.data_wms
-      });
-      if (Array.isArray(data)) {
-        setWmsList(data);
+      // Stage 1: Fetch initial batch ordered by location asc so page 1 matches default view immediately
+      const { data: firstBatch, error: firstErr } = await supabase
+        .from('data_wms')
+        .select(SUPABASE_TABLE_COLUMNS.data_wms)
+        .order('location', { ascending: true })
+        .order('id_wms', { ascending: true })
+        .range(0, WMS_FIRST_BATCH_SIZE - 1);
+
+      if (runId !== fetchRunIdRef.current) return;
+
+      if (firstErr) {
+        throw firstErr;
       }
+
+      const initialRows = (firstBatch || []) as WmsItem[];
+      if (initialRows.length < WMS_FIRST_BATCH_SIZE) {
+        // Total data fits in a single fast batch
+        setWmsList(initialRows);
+        memoryWmsCache = initialRows;
+        memoryWmsCacheTimestamp = Date.now();
+        setIsLoading(false);
+        setIsRefreshing(false);
+        setIsBackgroundSyncing(false);
+        return;
+      }
+
+      // Show initial batch right away if no warm cache, or keep warm cache until complete
+      if (!hasWarmCache || options?.forceFresh) {
+        setWmsList(initialRows);
+      }
+      setIsLoading(false);
+      setIsBackgroundSyncing(true);
+
+      // Stage 2: Load remaining batches in background without blocking main thread
+      const collectedMap = new Map<string, WmsItem>();
+      for (let i = 0; i < initialRows.length; i++) {
+        collectedMap.set(initialRows[i].id_wms, initialRows[i]);
+      }
+
+      let offset = WMS_FIRST_BATCH_SIZE;
+      let hasMore = true;
+
+      while (hasMore) {
+        if (runId !== fetchRunIdRef.current) return;
+
+        const { data: nextBatch, error: nextErr } = await supabase
+          .from('data_wms')
+          .select(SUPABASE_TABLE_COLUMNS.data_wms)
+          .order('location', { ascending: true })
+          .order('id_wms', { ascending: true })
+          .range(offset, offset + WMS_BG_BATCH_SIZE - 1);
+
+        if (runId !== fetchRunIdRef.current) return;
+
+        if (nextErr) {
+          console.warn(`[WMS Stage 2 Fetch] Error offset ${offset}:`, nextErr);
+          break;
+        }
+
+        const rows = (nextBatch || []) as WmsItem[];
+        if (rows.length === 0) {
+          hasMore = false;
+          break;
+        }
+
+        for (let i = 0; i < rows.length; i++) {
+          collectedMap.set(rows[i].id_wms, rows[i]);
+        }
+
+        if (rows.length < WMS_BG_BATCH_SIZE) {
+          hasMore = false;
+        } else {
+          offset += WMS_BG_BATCH_SIZE;
+          // Incremental update during very large multi-thousand row loads
+          const snapshot = Array.from(collectedMap.values());
+          startTransition(() => {
+            if (runId === fetchRunIdRef.current) {
+              setWmsList(snapshot);
+            }
+          });
+        }
+      }
+
+      if (runId !== fetchRunIdRef.current) return;
+      const finalRows = Array.from(collectedMap.values());
+      memoryWmsCache = finalRows;
+      memoryWmsCacheTimestamp = Date.now();
+      startTransition(() => {
+        if (runId === fetchRunIdRef.current) {
+          setWmsList(finalRows);
+        }
+      });
     } catch (err: any) {
+      if (runId !== fetchRunIdRef.current) return;
       console.error('Error fetching data_wms:', err);
       if (err?.message?.includes('does not exist') || err?.code === '42P01') {
         setLastSupabaseError(
@@ -492,8 +825,11 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
         setLastSupabaseError(err?.message || 'Gagal terhubung ke tabel data_wms');
       }
     } finally {
-      setIsLoading(false);
-      setIsRefreshing(false);
+      if (runId === fetchRunIdRef.current) {
+        setIsLoading(false);
+        setIsRefreshing(false);
+        setIsBackgroundSyncing(false);
+      }
     }
   }, []);
 
@@ -502,11 +838,16 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     try {
       localStorage.removeItem('wms_cache_v1');
     } catch {}
-    fetchMasterData();
     fetchWmsData();
 
+    // Defer master barang network sync so it doesn't compete with initial WMS table render
+    const masterTimer = window.setTimeout(() => {
+      fetchMasterData();
+    }, 1200);
+
+    let channel: any = null;
     if (isSupabaseConfigured) {
-      const channel = supabase
+      channel = supabase
         .channel('wms_realtime', {
           config: { broadcast: { self: false } }
         })
@@ -543,12 +884,16 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
         .subscribe();
 
       realtimeChannelRef.current = channel;
+    }
 
-      return () => {
+    return () => {
+      fetchRunIdRef.current++;
+      window.clearTimeout(masterTimer);
+      if (channel) {
         realtimeChannelRef.current = null;
         supabase.removeChannel(channel);
-      };
-    }
+      }
+    };
   }, [fetchMasterData, fetchWmsData]);
 
   // Unique Filter Options
@@ -558,78 +903,103 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
 
   const uniqueLocations = useMemo(() => {
     const set = new Set<string>();
-    wmsList.forEach(item => {
-      if (item.location && item.location.trim() !== '' && item.location !== '-') {
-        set.add(item.location.trim());
+    for (let i = 0; i < wmsList.length; i++) {
+      const loc = wmsList[i].location;
+      if (loc && loc.trim() !== '' && loc !== '-') {
+        set.add(loc.trim());
       }
-    });
-    return Array.from(set).sort();
+    }
+    return Array.from(set).sort(WMS_COLLATOR.compare);
   }, [wmsList]);
 
-  const isLocationFiltered = Boolean(locationFilter.trim() && locationFilter.trim().toUpperCase() !== 'ALL');
+  const locationSuggestions = useMemo(() => {
+    const q = deferredLocationFilter.trim().toLowerCase();
+    if (!q) return uniqueLocations.slice(0, 50);
+    const matched: string[] = [];
+    for (let i = 0; i < uniqueLocations.length && matched.length < 50; i++) {
+      if (uniqueLocations[i].toLowerCase().includes(q)) {
+        matched.push(uniqueLocations[i]);
+      }
+    }
+    return matched;
+  }, [uniqueLocations, deferredLocationFilter]);
+
+  const isLocationFiltered = Boolean(deferredLocationFilter.trim() && deferredLocationFilter.trim().toUpperCase() !== 'ALL');
 
   const uniqueTujuanList = useMemo(() => {
     const set = new Set<string>();
-    wmsList.forEach(item => {
-      if (item.tujuan && item.tujuan !== '-') set.add(item.tujuan.trim());
-    });
-    return Array.from(set).sort();
+    for (let i = 0; i < wmsList.length; i++) {
+      const tj = wmsList[i].tujuan;
+      if (tj && tj !== '-') set.add(tj.trim());
+    }
+    return Array.from(set).sort(WMS_COLLATOR.compare);
   }, [wmsList]);
 
-  // Filtered and Sorted list
+  // Filtered list (separated from sort so sort changes don't re-run filters)
+  const filteredOnlyWms = useMemo(() => {
+    const hasSearch = Boolean(deferredSearchQuery.trim());
+    const rawQ = deferredSearchQuery.trim();
+    const q = rawQ.toLowerCase();
+    const isRakQ = hasSearch ? isRakSearchQuery(rawQ) : false;
+    const statusTarget = statusFilter.toLowerCase();
+    const tujuanTarget = tujuanFilter.toLowerCase();
+
+    return wmsList.filter(item => {
+      if (statusFilter !== 'ALL') {
+        const st = (item.status || '').trim();
+        const normSt = st === 'Ada' ? 'Ada' : st === 'Beda' ? 'Beda' : st === 'Tidak' ? 'Tidak' : 'Cek';
+        if (normSt.toLowerCase() !== statusTarget) return false;
+      }
+      if (tujuanFilter !== 'ALL' && (item.tujuan || '').toLowerCase() !== tujuanTarget) return false;
+      if (isLocationFiltered) {
+        if (!matchesRakLocation(item.location, deferredLocationFilter)) return false;
+      }
+
+      if (hasSearch) {
+        const matchLoc = matchesRakLocation(item.location, rawQ);
+        if (isRakQ) {
+          const strOther = `${item.id_wms} ${item.item_code} ${item.batch} ${item.lpn_serial_number}`.toLowerCase();
+          if (!matchLoc && !strOther.includes(q)) return false;
+        } else {
+          const str = `${item.id_wms} ${item.item_code} ${item.item_name} ${item.batch} ${item.lpn_serial_number} ${item.status} ${item.tujuan} ${item.note}`.toLowerCase();
+          if (!str.includes(q) && !matchLoc) return false;
+        }
+      }
+      return true;
+    });
+  }, [wmsList, statusFilter, tujuanFilter, deferredLocationFilter, deferredSearchQuery, isLocationFiltered]);
+
+  // Sorted list using pre-built Intl.Collator (dramatically faster than inline localeCompare on old devices)
   const filteredWms = useMemo(() => {
-    return wmsList
-      .filter(item => {
-        if (statusFilter !== 'ALL') {
-          const st = (item.status || '').trim();
-          const normSt = st === 'Ada' ? 'Ada' : st === 'Beda' ? 'Beda' : st === 'Tidak' ? 'Tidak' : 'Cek';
-          if (normSt.toLowerCase() !== statusFilter.toLowerCase()) return false;
-        }
-        if (tujuanFilter !== 'ALL' && (item.tujuan || '').toLowerCase() !== tujuanFilter.toLowerCase()) return false;
-        if (isLocationFiltered) {
-          if (!matchesRakLocation(item.location, locationFilter)) return false;
-        }
+    if (!sortField || sortField === 'status') return filteredOnlyWms;
+    const copy = [...filteredOnlyWms];
+    copy.sort((a, b) => {
+      const valA = a[sortField] ?? '';
+      const valB = b[sortField] ?? '';
+      if (typeof valA === 'number' && typeof valB === 'number') {
+        return sortOrder === 'asc' ? valA - valB : valB - valA;
+      }
+      const cmp = WMS_COLLATOR.compare(String(valA), String(valB));
+      return sortOrder === 'asc' ? cmp : -cmp;
+    });
+    return copy;
+  }, [filteredOnlyWms, sortField, sortOrder]);
 
-        if (searchQuery.trim()) {
-          const rawQ = searchQuery.trim();
-          const q = rawQ.toLowerCase();
-          const matchLoc = matchesRakLocation(item.location, rawQ);
-          if (isRakSearchQuery(rawQ)) {
-            const strOther = `${item.id_wms} ${item.item_code} ${item.batch} ${item.lpn_serial_number}`.toLowerCase();
-            if (!matchLoc && !strOther.includes(q)) return false;
-          } else {
-            const str = `${item.id_wms} ${item.item_code} ${item.item_name} ${item.batch} ${item.lpn_serial_number} ${item.status} ${item.tujuan} ${item.note}`.toLowerCase();
-            if (!str.includes(q) && !matchLoc) return false;
-          }
-        }
-        return true;
-      })
-      .sort((a, b) => {
-        // Jangan sort berdasarkan status agar baris tidak otomatis berpindah posisi saat status diupdate
-        if (!sortField || sortField === 'status') return 0;
-        const valA = a[sortField] ?? '';
-        const valB = b[sortField] ?? '';
-        if (typeof valA === 'number' && typeof valB === 'number') {
-          return sortOrder === 'asc' ? valA - valB : valB - valA;
-        }
-        return sortOrder === 'asc'
-          ? String(valA).localeCompare(String(valB), undefined, { numeric: true, sensitivity: 'base' })
-          : String(valB).localeCompare(String(valA), undefined, { numeric: true, sensitivity: 'base' });
-      });
-  }, [wmsList, statusFilter, tujuanFilter, locationFilter, searchQuery, sortField, sortOrder, isLocationFiltered]);
-
-  const handleSortColumn = (field: keyof WmsItem) => {
+  const handleSortColumn = useCallback((field: keyof WmsItem) => {
     if (field === 'status') return;
-    if (sortField === field) {
-      setSortOrder(prev => (prev === 'asc' ? 'desc' : 'asc'));
-    } else {
-      setSortField(field);
+    setSortField(prevField => {
+      if (prevField === field) {
+        setSortOrder(prev => (prev === 'asc' ? 'desc' : 'asc'));
+        return prevField;
+      }
       setSortOrder('asc');
-    }
-  };
+      return field;
+    });
+    setCurrentPage(1);
+  }, []);
 
   // Double-click pada cell lokasi untuk otomatis memfilter lokasi
-  const handleLocationDoubleClick = (loc: string | undefined | null) => {
+  const handleLocationDoubleClick = useCallback((loc: string | undefined | null) => {
     if (!loc || loc === '-' || !loc.trim()) return;
     const cleanLoc = loc.trim();
     setLocationFilter(cleanLoc);
@@ -639,40 +1009,55 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
       locationInputRef.current.select();
     }
     showToast('Filter Lokasi', `Lokasi difilter: "${cleanLoc}"`, 'info');
-  };
+  }, [showToast]);
 
-  // Pagination
+  // Pagination & Page Clamping
+  const totalPages = rowsPerPage === 'ALL' ? 1 : Math.max(1, Math.ceil(filteredWms.length / (rowsPerPage as number)));
+  const safeCurrentPage = Math.min(currentPage, totalPages);
+
+  useEffect(() => {
+    if (currentPage > totalPages) {
+      setCurrentPage(totalPages);
+    }
+  }, [currentPage, totalPages]);
+
   const paginatedList = useMemo(() => {
     if (rowsPerPage === 'ALL') return filteredWms;
-    const start = (currentPage - 1) * rowsPerPage;
+    const start = (safeCurrentPage - 1) * rowsPerPage;
     return filteredWms.slice(start, start + rowsPerPage);
-  }, [filteredWms, currentPage, rowsPerPage]);
+  }, [filteredWms, safeCurrentPage, rowsPerPage]);
 
-  const totalPages = rowsPerPage === 'ALL' ? 1 : Math.ceil(filteredWms.length / (rowsPerPage as number));
+  const selectedIdSet = useMemo(() => new Set(selectedIds), [selectedIds]);
+
+  const isAllCurrentPageSelected = useMemo(
+    () => paginatedList.length > 0 && paginatedList.every(i => selectedIdSet.has(i.id_wms)),
+    [paginatedList, selectedIdSet]
+  );
 
   // Selection handlers
-  const handleSelectAllCurrentPage = () => {
+  const handleSelectAllCurrentPage = useCallback(() => {
     const pageIds = paginatedList.map(item => item.id_wms);
-    const allSelected = pageIds.every(id => selectedIds.includes(id));
-    if (allSelected) {
-      setSelectedIds(prev => prev.filter(id => !pageIds.includes(id)));
+    if (isAllCurrentPageSelected) {
+      const pageSet = new Set(pageIds);
+      setSelectedIds(prev => prev.filter(id => !pageSet.has(id)));
     } else {
       setSelectedIds(prev => Array.from(new Set([...prev, ...pageIds])));
     }
-  };
+  }, [paginatedList, isAllCurrentPageSelected]);
 
-  const handleSelectAllFiltered = () => {
+  const handleSelectAllFiltered = useCallback(() => {
     const allIds = filteredWms.map(item => item.id_wms);
     setSelectedIds(allIds);
     showToast('Semua Dipilih', `${allIds.length} item terpilih untuk operasi massal`, 'info');
-  };
+  }, [filteredWms, showToast]);
 
-  const handleToggleSelectRow = (id: string) => {
+  const handleToggleSelectRow = useCallback((id: string) => {
     setSelectedIds(prev => (prev.includes(id) ? prev.filter(x => x !== id) : [...prev, id]));
-  };
+  }, []);
 
   // Open Form Modal
-  const handleOpenAddModal = () => {
+  const handleOpenAddModal = useCallback(() => {
+    if (barangList.length === 0) fetchMasterData();
     const nowIso = new Date().toISOString();
     const newId = `WMS-${nowIso.slice(0, 10).replace(/-/g, '')}-${Math.floor(1000 + Math.random() * 9000)}`;
     setFormData({
@@ -705,15 +1090,26 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     setBarangSearchText('');
     setIsEditMode(false);
     setShowFormModal(true);
-  };
+  }, [barangList.length, fetchMasterData, currentUser?.nama]);
 
-  const handleOpenEditModal = (item: WmsItem) => {
+  const handleOpenEditModal = useCallback((item: WmsItem) => {
+    if (barangList.length === 0) fetchMasterData();
     setSelectedItem(item);
     setFormData({ ...item });
     setBarangSearchText(`${item.item_code} - ${item.item_name}`);
     setIsEditMode(true);
     setShowFormModal(true);
-  };
+  }, [barangList.length, fetchMasterData]);
+
+  const handleOpenDetailModal = useCallback((item: WmsItem) => {
+    setSelectedItem(item);
+    setShowDetailModal(true);
+  }, []);
+
+  const handleOpenDeleteModal = useCallback((item: WmsItem) => {
+    setSelectedItem(item);
+    setShowDeleteModal(true);
+  }, []);
 
   const handleSelectMasterBarang = (barang: DataBarang) => {
     setFormData(prev => {
@@ -1247,6 +1643,7 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
   // =========================================================================
 
   const handleOpenPasteModal = () => {
+    if (barangList.length === 0) fetchMasterData();
     setPastedRawText('');
     setPastedRows([]);
     setPasteDefaultTujuan('');
@@ -2312,7 +2709,10 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
 
           {/* Upload Excel */}
           <button
-            onClick={() => setShowExcelModal(true)}
+            onClick={() => {
+              if (barangList.length === 0) fetchMasterData();
+              setShowExcelModal(true);
+            }}
             className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-900 text-white text-xs font-bold transition-all cursor-pointer"
             title="Upload File Excel WMS"
           >
@@ -2369,10 +2769,10 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
           <button
             onClick={() => {
               setIsRefreshing(true);
-              fetchWmsData();
+              fetchWmsData({ forceFresh: true });
             }}
             disabled={isLoading || isRefreshing}
-            className="p-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 transition-all cursor-pointer disabled:opacity-50"
+            className="p-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 transition-colors cursor-pointer disabled:opacity-50"
             title="Muat Ulang Data"
           >
             <RefreshCw size={13} className={isLoading || isRefreshing ? 'animate-spin text-cyan-600' : ''} />
@@ -2432,7 +2832,7 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
               }`}
             />
             <datalist id="wms-location-suggestions">
-              {uniqueLocations.map(loc => (
+              {locationSuggestions.map(loc => (
                 <option key={loc} value={loc} />
               ))}
             </datalist>
@@ -2562,10 +2962,10 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
             <button
               onClick={() => {
                 setIsRefreshing(true);
-                fetchWmsData();
+                fetchWmsData({ forceFresh: true });
               }}
               disabled={isLoading || isRefreshing}
-              className="lg:hidden p-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 transition-all cursor-pointer disabled:opacity-50"
+              className="lg:hidden p-1.5 rounded-lg bg-slate-50 hover:bg-slate-100 border border-slate-200 text-slate-700 transition-colors cursor-pointer disabled:opacity-50"
               title="Muat Ulang Data"
             >
               <RefreshCw size={13} className={isLoading || isRefreshing ? 'animate-spin text-cyan-600' : ''} />
@@ -2583,7 +2983,7 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
                 <th className="px-2 py-1.5 w-10 text-center">
                   <input
                     type="checkbox"
-                    checked={paginatedList.length > 0 && paginatedList.every(i => selectedIds.includes(i.id_wms))}
+                    checked={isAllCurrentPageSelected}
                     onChange={handleSelectAllCurrentPage}
                     className="rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer"
                   />
@@ -2750,12 +3150,50 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
             </thead>
             <tbody className="divide-y divide-slate-100 font-medium">
               {isLoading ? (
-                <tr>
-                  <td colSpan={10 + (showLocationColumn ? 1 : 0) + (showLpnColumn ? 1 : 0)} className="p-8 text-center text-slate-400">
-                    <RefreshCw size={24} className="animate-spin mx-auto text-cyan-600 mb-2" />
-                    Memuat data WMS...
-                  </td>
-                </tr>
+                Array.from({ length: 8 }).map((_, idx) => (
+                  <tr key={`wms-skeleton-${idx}`} className="animate-pulse">
+                    <td className="px-2 py-2 text-center">
+                      <div className="h-3.5 w-3.5 rounded bg-slate-200 mx-auto" />
+                    </td>
+                    <td className="px-2.5 py-2">
+                      <div className="h-5 w-14 rounded bg-slate-200" />
+                    </td>
+                    {showLocationColumn && (
+                      <td className="px-2.5 py-2">
+                        <div className="h-3.5 w-28 rounded bg-slate-200" />
+                      </td>
+                    )}
+                    <td className="px-2.5 py-2">
+                      <div className="h-3.5 w-48 rounded bg-slate-200" />
+                    </td>
+                    <td className="px-2.5 py-2 text-right">
+                      <div className="h-3.5 w-10 rounded bg-slate-200 ml-auto" />
+                    </td>
+                    <td className="px-2.5 py-2 text-right">
+                      <div className="h-3.5 w-14 rounded bg-slate-200 ml-auto" />
+                    </td>
+                    {showLpnColumn && (
+                      <td className="px-2.5 py-2">
+                        <div className="h-5 w-24 rounded bg-slate-200" />
+                      </td>
+                    )}
+                    <td className="px-2.5 py-2">
+                      <div className="h-3.5 w-20 rounded bg-slate-200" />
+                    </td>
+                    <td className="px-2.5 py-2">
+                      <div className="h-3.5 w-20 rounded bg-slate-200" />
+                    </td>
+                    <td className="px-2.5 py-2">
+                      <div className="h-3.5 w-24 rounded bg-slate-200" />
+                    </td>
+                    <td className="px-2.5 py-2">
+                      <div className="h-3.5 w-20 rounded bg-slate-200" />
+                    </td>
+                    <td className="px-2 py-2">
+                      <div className="h-4 w-16 rounded bg-slate-200 mx-auto" />
+                    </td>
+                  </tr>
+                ))
               ) : paginatedList.length === 0 ? (
                 <tr>
                   <td colSpan={10 + (showLocationColumn ? 1 : 0) + (showLpnColumn ? 1 : 0)} className="p-8 text-center text-slate-400">
@@ -2764,179 +3202,22 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
                   </td>
                 </tr>
               ) : (
-                paginatedList.map(item => {
-                  const isSelected = selectedIds.includes(item.id_wms);
-                  const isScanned = item.status === 'Ada';
-
-                  return (
-                    <tr
-                      key={item.id_wms}
-                      className={`transition-colors ${
-                        isSelected
-                          ? 'bg-cyan-50/40 hover:bg-cyan-50/60'
-                          : isScanned
-                          ? 'bg-emerald-50/35 hover:bg-emerald-50/60'
-                          : 'hover:bg-slate-50/80'
-                      }`}
-                    >
-                      {/* Checkbox */}
-                      <td className="px-2 py-1 text-center">
-                        <input
-                          type="checkbox"
-                          checked={isSelected}
-                          onChange={() => handleToggleSelectRow(item.id_wms)}
-                          className="rounded text-cyan-600 focus:ring-cyan-500 cursor-pointer"
-                        />
-                      </td>
-
-                      {/* 1. STATUS (Dropdown: Cek, Ada, Beda, Tidak) */}
-                      <td className="px-2.5 py-1 whitespace-nowrap">
-                        <select
-                          value={
-                            item.status === 'Ada'
-                              ? 'Ada'
-                              : item.status === 'Beda'
-                              ? 'Beda'
-                              : item.status === 'Tidak'
-                              ? 'Tidak'
-                              : 'Cek'
-                          }
-                          onChange={e => handleUpdateStatusInline(item.id_wms, e.target.value)}
-                          className={`px-2 py-0.5 rounded text-xs font-bold border transition-all cursor-pointer focus:outline-none focus:ring-1.5 focus:ring-cyan-500 shadow-2xs ${
-                            item.status === 'Ada'
-                              ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                              : item.status === 'Beda'
-                              ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
-                              : item.status === 'Tidak'
-                              ? 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
-                              : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
-                          }`}
-                        >
-                          <option value="Cek">Cek</option>
-                          <option value="Ada">Ada</option>
-                          <option value="Beda">Beda</option>
-                          <option value="Tidak">Tidak</option>
-                        </select>
-                      </td>
-
-                      {/* 2. LOCATION (Double-click to filter) */}
-                      {showLocationColumn && (
-                        <td
-                          onDoubleClick={() => handleLocationDoubleClick(item.location)}
-                          className="px-2.5 py-1 text-slate-700 whitespace-nowrap font-medium cursor-pointer hover:bg-cyan-50/80 hover:text-cyan-800 hover:font-bold transition-all select-none group/loc"
-                          title="Double-klik untuk filter otomatis lokasi ini"
-                        >
-                          <div className="inline-flex items-center gap-1">
-                            <MapPin size={11} className="text-slate-400 group-hover/loc:text-cyan-600 transition-colors" />
-                            <span>{item.location || '-'}</span>
-                          </div>
-                        </td>
-                      )}
-
-                      {/* 3. ITEM NAME */}
-                      <td className="px-2.5 py-1 text-slate-900 font-semibold max-w-xs truncate" title={item.item_name}>
-                        {item.item_name}
-                      </td>
-
-                      {/* 4. LAST QTY */}
-                      <td className="px-2.5 py-1 text-right font-mono font-bold text-cyan-700 whitespace-nowrap">
-                        {item.last_qty ?? 0}
-                      </td>
-
-                      {/* 5. QTY CONVERT */}
-                      <td className="px-2.5 py-1 text-right font-mono font-bold text-slate-700 whitespace-nowrap">
-                        {item.qty_convert ?? 0}{' '}
-                        <span className="text-[10px] font-normal text-slate-500">{item.uom_convert || 'PCS'}</span>
-                      </td>
-
-                      {/* SN / LPN (Klik untuk tampilkan QR Code & tandai Sudah Scan -> Status Ada) */}
-                      {showLpnColumn && (
-                        <td className="px-2.5 py-1 font-mono text-slate-700 whitespace-nowrap">
-                          {item.lpn_serial_number && item.lpn_serial_number.trim() && item.lpn_serial_number.trim() !== '-' ? (
-                            <button
-                              type="button"
-                              onClick={e => {
-                                e.stopPropagation();
-                                handleOpenQrModal(item);
-                              }}
-                              title={
-                                isScanned
-                                  ? `Sudah discan (Status: Ada) — Klik untuk lihat ulang QR Code: ${item.lpn_serial_number.trim()}`
-                                  : `Belum discan — Klik untuk tampilkan QR Code & ubah status ke Ada: ${item.lpn_serial_number.trim()}`
-                              }
-                              className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
-                                isScanned
-                                  ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300 focus-visible:ring-emerald-500'
-                                  : 'bg-slate-100 hover:bg-cyan-50 text-slate-800 hover:text-cyan-800 border-slate-200 hover:border-cyan-300 focus-visible:ring-cyan-500'
-                              }`}
-                            >
-                              {isScanned ? (
-                                <CheckCircle2 size={12} className="text-emerald-600 shrink-0" />
-                              ) : (
-                                <QrCode size={12} className="text-slate-500 shrink-0" />
-                              )}
-                              <span>{item.lpn_serial_number.trim()}</span>
-                              {isScanned && (
-                                <span className="font-sans text-[10px] font-bold text-emerald-700 pl-1.5 ml-0.5 border-l border-emerald-300">
-                                  Sudah Scan
-                                </span>
-                              )}
-                            </button>
-                          ) : (
-                            <span className="text-slate-400">-</span>
-                          )}
-                        </td>
-                      )}
-
-                      {/* 6. BATCH */}
-                      <td className="px-2.5 py-1 font-mono text-slate-700 whitespace-nowrap">{item.batch || '-'}</td>
-
-                      {/* 7. EXPIRED DATE */}
-                      <td className="px-2.5 py-1 font-mono text-slate-600 whitespace-nowrap">{item.expired_date || '-'}</td>
-
-                      {/* 8. NOTE */}
-                      <td className="px-2.5 py-1 text-slate-600 max-w-xs truncate" title={item.note || '-'}>
-                        {item.note || '-'}
-                      </td>
-
-                      {/* 9. TUJUAN */}
-                      <td className="px-2.5 py-1 text-slate-600 whitespace-nowrap">{item.tujuan || 'WMS'}</td>
-
-                      {/* AKSI */}
-                      <td className="px-2 py-1 text-center whitespace-nowrap">
-                        <div className="flex items-center justify-center gap-1">
-                          <button
-                            onClick={() => {
-                              setSelectedItem(item);
-                              setShowDetailModal(true);
-                            }}
-                            className="p-1 text-slate-500 hover:text-slate-800 hover:bg-slate-100 rounded transition-all cursor-pointer"
-                            title="Detail"
-                          >
-                            <Eye size={13} />
-                          </button>
-                          <button
-                            onClick={() => handleOpenEditModal(item)}
-                            className="p-1 text-blue-600 hover:text-blue-800 hover:bg-blue-50 rounded transition-all cursor-pointer"
-                            title="Edit"
-                          >
-                            <Edit2 size={13} />
-                          </button>
-                          <button
-                            onClick={() => {
-                              setSelectedItem(item);
-                              setShowDeleteModal(true);
-                            }}
-                            className="p-1 text-red-600 hover:text-red-800 hover:bg-red-50 rounded transition-all cursor-pointer"
-                            title="Hapus Data WMS"
-                          >
-                            <Trash2 size={13} />
-                          </button>
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })
+                paginatedList.map(item => (
+                  <WmsTableRow
+                    key={item.id_wms}
+                    item={item}
+                    isSelected={selectedIdSet.has(item.id_wms)}
+                    showLocationColumn={showLocationColumn}
+                    showLpnColumn={showLpnColumn}
+                    onToggleSelect={handleToggleSelectRow}
+                    onUpdateStatus={handleUpdateStatusInline}
+                    onLocationDoubleClick={handleLocationDoubleClick}
+                    onOpenQrModal={handleOpenQrModal}
+                    onOpenDetail={handleOpenDetailModal}
+                    onOpenEdit={handleOpenEditModal}
+                    onOpenDelete={handleOpenDeleteModal}
+                  />
+                ))
               )}
             </tbody>
           </table>
@@ -2944,9 +3225,27 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
 
         {/* PAGINATION */}
         <div className="p-3 border-t border-slate-100 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-600">
-          <div>
-            Menampilkan <span className="font-bold">{paginatedList.length}</span> dari{' '}
-            <span className="font-bold">{filteredWms.length}</span> baris
+          <div className="flex flex-wrap items-center gap-2 tabular-nums">
+            <span>
+              Menampilkan{' '}
+              <span className="font-bold text-slate-800">
+                {filteredWms.length === 0
+                  ? 0
+                  : rowsPerPage === 'ALL'
+                  ? `1–${filteredWms.length}`
+                  : `${(safeCurrentPage - 1) * rowsPerPage + 1}–${Math.min(
+                      safeCurrentPage * rowsPerPage,
+                      filteredWms.length
+                    )}`}
+              </span>{' '}
+              dari <span className="font-bold text-slate-800">{filteredWms.length.toLocaleString('id-ID')}</span> baris
+            </span>
+            {isBackgroundSyncing && (
+              <span className="inline-flex items-center gap-1 text-[11px] text-cyan-700 font-medium">
+                <RefreshCw size={11} className="animate-spin" />
+                <span>Memuat sisa data...</span>
+              </span>
+            )}
           </div>
           <div className="flex items-center gap-2">
             <select
@@ -2955,32 +3254,56 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
                 setRowsPerPage(e.target.value === 'ALL' ? 'ALL' : Number(e.target.value));
                 setCurrentPage(1);
               }}
-              className="px-2 py-1 rounded border border-slate-200 bg-slate-50 text-xs"
+              aria-label="Jumlah baris per halaman"
+              className="px-2 py-1 rounded border border-slate-200 bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
             >
-              <option value="15">15 Baris</option>
-              <option value="50">50 Baris</option>
+              <option value="25">25 Baris</option>
+              <option value="50">50 Baris (Standar)</option>
               <option value="100">100 Baris</option>
+              <option value="200">200 Baris</option>
               <option value="ALL">Semua Data</option>
             </select>
 
-            {rowsPerPage !== 'ALL' && (
-              <div className="flex items-center gap-1">
+            {rowsPerPage !== 'ALL' && totalPages > 1 && (
+              <div className="flex items-center gap-1 tabular-nums">
                 <button
-                  disabled={currentPage <= 1}
+                  type="button"
+                  disabled={safeCurrentPage <= 1}
+                  onClick={() => setCurrentPage(1)}
+                  className="px-2 py-1 rounded border border-slate-200 disabled:opacity-40 hover:bg-slate-100 font-semibold cursor-pointer disabled:cursor-default"
+                  title="Halaman Pertama"
+                >
+                  1
+                </button>
+                <button
+                  type="button"
+                  disabled={safeCurrentPage <= 1}
                   onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
-                  className="p-1 rounded border border-slate-200 disabled:opacity-40 hover:bg-slate-100"
+                  aria-label="Halaman sebelumnya"
+                  className="p-1 rounded border border-slate-200 disabled:opacity-40 hover:bg-slate-100 cursor-pointer disabled:cursor-default"
                 >
                   <ChevronLeft size={14} />
                 </button>
-                <span className="px-2 font-bold">
-                  {currentPage} / {totalPages || 1}
+                <span className="px-2 font-bold text-slate-800 whitespace-nowrap">
+                  {safeCurrentPage} / {totalPages}
                 </span>
                 <button
-                  disabled={currentPage >= totalPages}
+                  type="button"
+                  disabled={safeCurrentPage >= totalPages}
                   onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
-                  className="p-1 rounded border border-slate-200 disabled:opacity-40 hover:bg-slate-100"
+                  aria-label="Halaman berikutnya"
+                  className="p-1 rounded border border-slate-200 disabled:opacity-40 hover:bg-slate-100 cursor-pointer disabled:cursor-default"
                 >
                   <ChevronRight size={14} />
+                </button>
+                <button
+                  type="button"
+                  disabled={safeCurrentPage >= totalPages}
+                  onClick={() => setCurrentPage(totalPages)}
+                  className="px-2 py-1 rounded border border-slate-200 disabled:opacity-40 hover:bg-slate-100 font-semibold cursor-pointer disabled:cursor-default"
+                  title="Halaman Terakhir"
+                >
+                  {totalPages}
                 </button>
               </div>
             )}
