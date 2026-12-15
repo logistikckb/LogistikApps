@@ -66,9 +66,14 @@ GRANT ALL ON TABLE public.data_wms TO anon, authenticated, service_role;
 
 ALTER TABLE public.data_wms ENABLE ROW LEVEL SECURITY;
 
-DROP POLICY IF EXISTS "Allow anon and authenticated full access" ON public.data_wms;
-DROP POLICY IF EXISTS "Allow public full access" ON public.data_wms;
-DROP POLICY IF EXISTS "Public access policy" ON public.data_wms;
+DO $$
+DECLARE pol record;
+BEGIN
+    FOR pol IN SELECT policyname FROM pg_policies WHERE schemaname = 'public' AND tablename = 'data_wms'
+    LOOP
+        EXECUTE format('DROP POLICY IF EXISTS %I ON public.data_wms;', pol.policyname);
+    END LOOP;
+END $$;
 
 CREATE POLICY "Allow anon and authenticated full access" ON public.data_wms
     FOR ALL TO anon, authenticated
@@ -87,6 +92,7 @@ BEGIN
     ) THEN
         ALTER PUBLICATION supabase_realtime ADD TABLE public.data_wms;
     END IF;
+    ALTER TABLE public.data_wms REPLICA IDENTITY FULL;
 EXCEPTION
     WHEN OTHERS THEN
         NULL;

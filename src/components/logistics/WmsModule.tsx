@@ -107,9 +107,14 @@ GRANT ALL ON TABLE public.data_wms TO anon, authenticated, service_role;
 
 ALTER TABLE public.data_wms ENABLE ROW LEVEL SECURITY;
 
-DROP POLICY IF EXISTS "Allow anon and authenticated full access" ON public.data_wms;
-DROP POLICY IF EXISTS "Allow public full access" ON public.data_wms;
-DROP POLICY IF EXISTS "Public access policy" ON public.data_wms;
+DO $$
+DECLARE pol record;
+BEGIN
+    FOR pol IN SELECT policyname FROM pg_policies WHERE schemaname = 'public' AND tablename = 'data_wms'
+    LOOP
+        EXECUTE format('DROP POLICY IF EXISTS %I ON public.data_wms;', pol.policyname);
+    END LOOP;
+END $$;
 
 CREATE POLICY "Allow anon and authenticated full access" ON public.data_wms
     FOR ALL TO anon, authenticated
@@ -127,6 +132,7 @@ BEGIN
     ) THEN
         ALTER PUBLICATION supabase_realtime ADD TABLE public.data_wms;
     END IF;
+    ALTER TABLE public.data_wms REPLICA IDENTITY FULL;
 EXCEPTION
     WHEN OTHERS THEN
         NULL;
@@ -422,6 +428,10 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
   const [showSqlModal, setShowSqlModal] = useState(false);
   const [sqlCopied, setSqlCopied] = useState(false);
   const fetchRunIdRef = useRef(0);
+  const wmsListLengthRef = useRef(wmsList.length);
+  wmsListLengthRef.current = wmsList.length;
+  const lastSilentSyncAtRef = useRef(0);
+  const recentlyDeletedAtRef = useRef<Map<string, number>>(new Map());
 
   // Search & Filter State
   const [searchQuery, setSearchQuery] = useState('');
@@ -465,6 +475,13 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
   const [showFormModal, setShowFormModal] = useState(false);
   const [showDetailModal, setShowDetailModal] = useState(false);
   const [showDeleteModal, setShowDeleteModal] = useState(false);
+  const [isDeletingSingle, setIsDeletingSingle] = useState(false);
+  const [bulkDeleteProgress, setBulkDeleteProgress] = useState<{
+    isDeleting: boolean;
+    current: number;
+    total: number;
+    percentage: number;
+  }>({ isDeleting: false, current: 0, total: 0, percentage: 0 });
   const [showExcelModal, setShowExcelModal] = useState(false);
 
   // Selected & Form Data
@@ -666,13 +683,13 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     return getCachedMasterBarangSync<DataBarang>();
   }, []);
 
-  // Sync in-memory session cache whenever wmsList changes
+  // Sync in-memory session cache whenever wmsList changes (including when all rows are deleted)
   useEffect(() => {
-    if (wmsList.length > 0) {
+    if (!isLoading && !isBackgroundSyncing) {
       memoryWmsCache = wmsList;
       memoryWmsCacheTimestamp = Date.now();
     }
-  }, [wmsList]);
+  }, [wmsList, isLoading, isBackgroundSyncing]);
 
   // Persist rowsPerPage preference per device
   useEffect(() => {
@@ -699,12 +716,30 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
   // Progressive Two-Stage Fetch from Supabase data_wms:
   // Stage 1 loads initial batch quickly so table renders immediately on old devices;
   // Stage 2 streams remaining rows in background via startTransition.
-  const fetchWmsData = useCallback(async (options?: { forceFresh?: boolean }) => {
+  const fetchWmsData = useCallback(async (options?: { forceFresh?: boolean; silent?: boolean }) => {
     const runId = ++fetchRunIdRef.current;
+    const fetchStartedAt = Date.now();
+    const filterOutLocallyDeleted = (rows: WmsItem[]) => {
+      const delMap = recentlyDeletedAtRef.current;
+      if (delMap.size === 0) return rows;
+      const now = Date.now();
+      for (const [id, ts] of delMap.entries()) {
+        if (now - ts > 60000) delMap.delete(id);
+      }
+      if (delMap.size === 0) return rows;
+      return rows.filter(r => {
+        const deletedTs = delMap.get(r.id_wms);
+        return deletedTs === undefined || deletedTs < fetchStartedAt;
+      });
+    };
+
     const hasWarmCache = Boolean(memoryWmsCache && memoryWmsCache.length > 0);
+    const hasRenderedData = wmsListLengthRef.current > 0 || hasWarmCache;
     const cacheIsFresh = hasWarmCache && Date.now() - memoryWmsCacheTimestamp < WMS_MEMORY_CACHE_TTL_MS;
 
-    if (hasWarmCache && !options?.forceFresh) {
+    if (options?.silent && hasRenderedData) {
+      setIsLoading(false);
+    } else if (hasWarmCache && !options?.forceFresh) {
       setIsLoading(false);
       if (cacheIsFresh) {
         setIsBackgroundSyncing(true);
@@ -739,18 +774,20 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
       const initialRows = (firstBatch || []) as WmsItem[];
       if (initialRows.length < WMS_FIRST_BATCH_SIZE) {
         // Total data fits in a single fast batch
-        setWmsList(initialRows);
-        memoryWmsCache = initialRows;
+        const safeInitial = filterOutLocallyDeleted(initialRows);
+        setWmsList(safeInitial);
+        memoryWmsCache = safeInitial;
         memoryWmsCacheTimestamp = Date.now();
+        lastSilentSyncAtRef.current = Date.now();
         setIsLoading(false);
         setIsRefreshing(false);
         setIsBackgroundSyncing(false);
         return;
       }
 
-      // Show initial batch right away if no warm cache, or keep warm cache until complete
-      if (!hasWarmCache || options?.forceFresh) {
-        setWmsList(initialRows);
+      // Show initial batch right away on cold open/manual force refresh; keep existing list during silent background sync
+      if (!options?.silent && (!hasWarmCache || options?.forceFresh)) {
+        setWmsList(filterOutLocallyDeleted(initialRows));
       }
       setIsLoading(false);
       setIsBackgroundSyncing(true);
@@ -796,7 +833,7 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
         } else {
           offset += WMS_BG_BATCH_SIZE;
           // Incremental update during very large multi-thousand row loads
-          const snapshot = Array.from(collectedMap.values());
+          const snapshot = filterOutLocallyDeleted(Array.from(collectedMap.values()));
           startTransition(() => {
             if (runId === fetchRunIdRef.current) {
               setWmsList(snapshot);
@@ -806,9 +843,10 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
       }
 
       if (runId !== fetchRunIdRef.current) return;
-      const finalRows = Array.from(collectedMap.values());
+      const finalRows = filterOutLocallyDeleted(Array.from(collectedMap.values()));
       memoryWmsCache = finalRows;
       memoryWmsCacheTimestamp = Date.now();
+      lastSilentSyncAtRef.current = Date.now();
       startTransition(() => {
         if (runId === fetchRunIdRef.current) {
           setWmsList(finalRows);
@@ -833,7 +871,7 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     }
   }, []);
 
-  // Initial Load & Realtime Sync (Incremental delta updates dari Supabase cloud)
+  // Initial Load, Realtime Sync (Postgres CDC + Broadcast) & Resume Sync on Tab/Device Wake
   useEffect(() => {
     try {
       localStorage.removeItem('wms_cache_v1');
@@ -845,6 +883,17 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
       fetchMasterData();
     }, 1200);
 
+    const triggerSilentSyncIfStale = () => {
+      if (document.visibilityState === 'hidden') return;
+      if (Date.now() - lastSilentSyncAtRef.current < 8000) return;
+      lastSilentSyncAtRef.current = Date.now();
+      fetchWmsData({ silent: true });
+    };
+
+    window.addEventListener('focus', triggerSilentSyncIfStale);
+    window.addEventListener('online', triggerSilentSyncIfStale);
+    document.addEventListener('visibilitychange', triggerSilentSyncIfStale);
+
     let channel: any = null;
     if (isSupabaseConfigured) {
       channel = supabase
@@ -855,17 +904,27 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
           if (payload.eventType === 'INSERT') {
             const newItem = payload.new as WmsItem;
             if (newItem?.id_wms) {
+              recentlyDeletedAtRef.current.delete(newItem.id_wms);
               setWmsList(prev => [newItem, ...prev.filter(i => i.id_wms !== newItem.id_wms)]);
             }
           } else if (payload.eventType === 'UPDATE') {
             const updatedItem = payload.new as WmsItem;
             if (updatedItem?.id_wms) {
+              recentlyDeletedAtRef.current.delete(updatedItem.id_wms);
               setWmsList(prev => prev.map(i => (i.id_wms === updatedItem.id_wms ? updatedItem : i)));
             }
           } else if (payload.eventType === 'DELETE') {
             const deletedId = (payload.old as any)?.id_wms;
             if (deletedId) {
+              recentlyDeletedAtRef.current.set(deletedId, Date.now());
               setWmsList(prev => prev.filter(i => i.id_wms !== deletedId));
+              setSelectedIds(prev => prev.filter(id => id !== deletedId));
+              if (memoryWmsCache) {
+                memoryWmsCache = memoryWmsCache.filter(i => i.id_wms !== deletedId);
+              }
+            } else {
+              // Fallback bila payload.old tidak menyertakan id_wms
+              fetchWmsData({ silent: true });
             }
           }
         })
@@ -881,6 +940,17 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
             )
           );
         })
+        .on('broadcast', { event: 'delete_sync' }, ({ payload }) => {
+          if (!payload || !Array.isArray(payload.ids) || payload.ids.length === 0) return;
+          const idSet = new Set<string>(payload.ids);
+          const now = Date.now();
+          payload.ids.forEach((id: string) => recentlyDeletedAtRef.current.set(id, now));
+          setWmsList(prev => prev.filter(i => !idSet.has(i.id_wms)));
+          setSelectedIds(prev => prev.filter(id => !idSet.has(id)));
+          if (memoryWmsCache) {
+            memoryWmsCache = memoryWmsCache.filter(i => !idSet.has(i.id_wms));
+          }
+        })
         .subscribe();
 
       realtimeChannelRef.current = channel;
@@ -889,6 +959,9 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     return () => {
       fetchRunIdRef.current++;
       window.clearTimeout(masterTimer);
+      window.removeEventListener('focus', triggerSilentSyncIfStale);
+      window.removeEventListener('online', triggerSilentSyncIfStale);
+      document.removeEventListener('visibilitychange', triggerSilentSyncIfStale);
       if (channel) {
         realtimeChannelRef.current = null;
         supabase.removeChannel(channel);
@@ -1185,6 +1258,7 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
       updated_at: nowIso
     };
 
+    recentlyDeletedAtRef.current.delete(finalItem.id_wms);
     if (isEditMode) {
       setWmsList(prev => prev.map(item => (item.id_wms === finalItem.id_wms ? finalItem : item)));
       showToast('Data Diperbarui', `Data WMS ${finalItem.id_wms} berhasil diperbarui`, 'success');
@@ -1309,6 +1383,153 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     );
   }, [qrModalItem, qrModalWasAlreadyScanned, qrModalPrevStatus, handleUpdateStatusInline, showToast]);
 
+  // Helper: Verified Chunked Delete ke Supabase (.select('id_wms') agar mendeteksi penolakan RLS / trigger diam-diam) + Broadcast delete_sync
+  const deleteWmsRowsFromSupabase = useCallback(
+    async (
+      ids: string[],
+      onProgress?: (processed: number, total: number, pct: number) => void
+    ): Promise<{
+      deletedIds: string[];
+      blockedIds: string[];
+      failedError: string | null;
+      rlsBlocked: boolean;
+    }> => {
+      const uniqueIds = Array.from(new Set(ids.filter(Boolean)));
+      if (!isSupabaseConfigured || uniqueIds.length === 0) {
+        const now = Date.now();
+        uniqueIds.forEach(id => recentlyDeletedAtRef.current.set(id, now));
+        return { deletedIds: uniqueIds, blockedIds: [], failedError: null, rlsBlocked: false };
+      }
+
+      const CHUNK_SIZE = 40;
+      const CONCURRENCY = 4;
+      const chunks: string[][] = [];
+      for (let i = 0; i < uniqueIds.length; i += CHUNK_SIZE) {
+        chunks.push(uniqueIds.slice(i, i + CHUNK_SIZE));
+      }
+
+      const confirmedDeletedSet = new Set<string>();
+      const blockedSet = new Set<string>();
+      let failedError: string | null = null;
+      let rlsBlocked = false;
+      let processedCount = 0;
+      let shouldAbort = false;
+
+      const processChunk = async (chunk: string[]) => {
+        if (shouldAbort) return;
+        try {
+          const deleteQuery =
+            chunk.length === 1
+              ? supabase.from('data_wms').delete().eq('id_wms', chunk[0]).select('id_wms')
+              : supabase.from('data_wms').delete().in('id_wms', chunk).select('id_wms');
+
+          const { data, error } = await deleteQuery;
+
+          if (error) {
+            console.error('Error deleting chunk from data_wms:', error);
+            failedError = error.message || 'Gagal menghapus data di server Supabase';
+            if (error.code === '42501' || /row-level security|permission denied/i.test(error.message || '')) {
+              rlsBlocked = true;
+              shouldAbort = true;
+            }
+            chunk.forEach(id => blockedSet.add(id));
+          } else {
+            const returnedIds = new Set<string>(
+              (Array.isArray(data) ? data : [])
+                .map((row: any) => row?.id_wms)
+                .filter(Boolean)
+            );
+
+            returnedIds.forEach(id => confirmedDeletedSet.add(id));
+
+            const missingIds = chunk.filter(id => !returnedIds.has(id));
+            if (missingIds.length > 0) {
+              // Verifikasi apakah baris benar-benar sudah tidak ada di DB atau ditolak diam-diam oleh RLS DELETE
+              const { data: stillExisting, error: verifyErr } = await supabase
+                .from('data_wms')
+                .select('id_wms')
+                .in('id_wms', missingIds);
+
+              if (verifyErr) {
+                console.warn('Error verifying deleted rows in data_wms:', verifyErr);
+                failedError = verifyErr.message || 'Gagal memverifikasi penghapusan di Supabase';
+                missingIds.forEach(id => blockedSet.add(id));
+              } else {
+                const existingSet = new Set<string>(
+                  (Array.isArray(stillExisting) ? stillExisting : [])
+                    .map((row: any) => row?.id_wms)
+                    .filter(Boolean)
+                );
+
+                for (const id of missingIds) {
+                  if (existingSet.has(id)) {
+                    blockedSet.add(id);
+                  } else {
+                    confirmedDeletedSet.add(id);
+                  }
+                }
+
+                if (existingSet.size > 0) {
+                  rlsBlocked = true;
+                  failedError =
+                    'Database Supabase menolak perintah DELETE pada tabel public.data_wms (kebijakan RLS DELETE / akses role anon belum diizinkan).';
+                  shouldAbort = true;
+                }
+              }
+            }
+          }
+        } catch (err: any) {
+          console.error('Exception deleting chunk from data_wms:', err);
+          failedError = err?.message || 'Koneksi ke server bermasalah saat menghapus data';
+          chunk.forEach(id => blockedSet.add(id));
+        } finally {
+          processedCount += chunk.length;
+          if (onProgress) {
+            const pct = Math.min(100, Math.round((processedCount / uniqueIds.length) * 100));
+            onProgress(Math.min(processedCount, uniqueIds.length), uniqueIds.length, pct);
+          }
+        }
+      };
+
+      let nextIndex = 0;
+      const workerCount = Math.min(CONCURRENCY, chunks.length);
+      const workers = Array.from({ length: workerCount }, async () => {
+        while (!shouldAbort) {
+          const idx = nextIndex++;
+          if (idx >= chunks.length) break;
+          await processChunk(chunks[idx]);
+        }
+      });
+
+      await Promise.all(workers);
+
+      const deletedIds = Array.from(confirmedDeletedSet);
+      const blockedIds = Array.from(blockedSet);
+
+      if (deletedIds.length > 0) {
+        const deletedAt = Date.now();
+        deletedIds.forEach(id => recentlyDeletedAtRef.current.set(id, deletedAt));
+        const deletedSet = new Set(deletedIds);
+        if (memoryWmsCache) {
+          memoryWmsCache = memoryWmsCache.filter(item => !deletedSet.has(item.id_wms));
+          memoryWmsCacheTimestamp = deletedAt;
+        }
+        if (realtimeChannelRef.current) {
+          for (let i = 0; i < deletedIds.length; i += 500) {
+            realtimeChannelRef.current.send({
+              type: 'broadcast',
+              event: 'delete_sync',
+              payload: { ids: deletedIds.slice(i, i + 500) }
+            });
+          }
+        }
+      }
+
+      return { deletedIds, blockedIds, failedError, rlsBlocked };
+    },
+    []
+  );
+
   // Bulk Status Update
   const handleExecuteBulkStatusUpdate = async () => {
     if (selectedIds.length === 0) {
@@ -1318,10 +1539,12 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
 
     setIsUpdatingBulkStatus(true);
     const nowIso = new Date().toISOString();
+    const targetIds = [...selectedIds];
+    const targetSet = new Set(targetIds);
 
     setWmsList(prev =>
       prev.map(item => {
-        if (selectedIds.includes(item.id_wms)) {
+        if (targetSet.has(item.id_wms)) {
           return { ...item, status: bulkStatusInput, tanggal_update: nowIso, updated_at: nowIso };
         }
         return item;
@@ -1329,29 +1552,45 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     );
 
     if (isSupabaseConfigured) {
-      try {
-        const { error } = await supabase
-          .from('data_wms')
-          .update({ status: bulkStatusInput, tanggal_update: nowIso, updated_at: nowIso })
-          .in('id_wms', selectedIds);
-        if (error) {
-          console.error('Error updating bulk status in Supabase:', error);
-          showToast('Gagal Sinkron Database', error.message, 'warning');
-        } else if (realtimeChannelRef.current) {
+      let failedMsg: string | null = null;
+      const updatedIds: string[] = [];
+      for (let i = 0; i < targetIds.length; i += 50) {
+        const chunk = targetIds.slice(i, i + 50);
+        try {
+          const { error } = await supabase
+            .from('data_wms')
+            .update({ status: bulkStatusInput, tanggal_update: nowIso, updated_at: nowIso })
+            .in('id_wms', chunk);
+          if (error) {
+            console.error('Error updating bulk status in Supabase:', error);
+            failedMsg = error.message;
+          } else {
+            updatedIds.push(...chunk);
+          }
+        } catch (e: any) {
+          console.error('Supabase bulk status error:', e);
+          failedMsg = e?.message || 'Koneksi bermasalah';
+        }
+      }
+
+      if (updatedIds.length > 0 && realtimeChannelRef.current) {
+        for (let i = 0; i < updatedIds.length; i += 500) {
           realtimeChannelRef.current.send({
             type: 'broadcast',
             event: 'status_sync',
-            payload: { ids: selectedIds, status: bulkStatusInput, updated_at: nowIso }
+            payload: { ids: updatedIds.slice(i, i + 500), status: bulkStatusInput, updated_at: nowIso }
           });
         }
-      } catch (e) {
-        console.error('Supabase bulk status error:', e);
+      }
+
+      if (failedMsg) {
+        showToast('Gagal Sinkron Database', failedMsg, 'warning');
       }
     }
 
     setIsUpdatingBulkStatus(false);
     setShowBulkStatusModal(false);
-    showToast('Status Diperbarui', `Status ${selectedIds.length} item berhasil diubah menjadi "${bulkStatusInput}"`, 'success');
+    showToast('Status Diperbarui', `Status ${targetIds.length} item berhasil diubah menjadi "${bulkStatusInput}"`, 'success');
   };
 
   // =========================================================================
@@ -1439,14 +1678,42 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
 
       if (bulkSourceAction === 'update_status') {
         const newStatus = bulkSourceStatus || targetConfig.sourceStatusDefault;
-        setWmsList(prev => prev.map(p => (selectedIds.includes(p.id_wms) ? { ...p, status: newStatus, updated_at: nowIso } : p)));
+        const targetSet = new Set(selectedIds);
+        setWmsList(prev => prev.map(p => (targetSet.has(p.id_wms) ? { ...p, status: newStatus, updated_at: nowIso } : p)));
         if (isSupabaseConfigured) {
-          await supabase.from('data_wms').update({ status: newStatus, updated_at: nowIso }).in('id_wms', selectedIds);
+          const updatedIds: string[] = [];
+          for (let i = 0; i < selectedIds.length; i += 50) {
+            const chunk = selectedIds.slice(i, i + 50);
+            const { error } = await supabase.from('data_wms').update({ status: newStatus, updated_at: nowIso }).in('id_wms', chunk);
+            if (!error) updatedIds.push(...chunk);
+          }
+          if (updatedIds.length > 0 && realtimeChannelRef.current) {
+            for (let i = 0; i < updatedIds.length; i += 500) {
+              realtimeChannelRef.current.send({
+                type: 'broadcast',
+                event: 'status_sync',
+                payload: { ids: updatedIds.slice(i, i + 500), status: newStatus, updated_at: nowIso }
+              });
+            }
+          }
         }
       } else if (bulkSourceAction === 'delete') {
-        setWmsList(prev => prev.filter(p => !selectedIds.includes(p.id_wms)));
-        if (isSupabaseConfigured) {
-          await supabase.from('data_wms').delete().in('id_wms', selectedIds);
+        const { deletedIds, failedError, rlsBlocked } = await deleteWmsRowsFromSupabase(selectedIds);
+        if (deletedIds.length > 0) {
+          const deletedSet = new Set(deletedIds);
+          setWmsList(prev => prev.filter(p => !deletedSet.has(p.id_wms)));
+        }
+        if (failedError || rlsBlocked) {
+          if (rlsBlocked) {
+            setLastSupabaseError(
+              'Penghapusan data di tabel public.data_wms ditolak oleh Supabase (RLS policy DELETE belum aktif untuk role anon). Klik "SQL Editor", salin skripnya, lalu Run di Supabase.'
+            );
+          }
+          showToast(
+            'Peringatan Hapus Sumber',
+            `${deletedIds.length} dari ${selectedIds.length} data sumber terhapus di database. ${failedError || ''}`,
+            'error'
+          );
         }
       }
 
@@ -1462,43 +1729,50 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
       if (onDataTransferred) onDataTransferred();
     } catch (err: any) {
       console.error('Bulk transfer failed:', err);
-      showToast('Gagal Pindah Data', err?.message || 'Terjadi kesalahan saat memproses transfer massal', 'danger');
+      showToast('Gagal Pindah Data', err?.message || 'Terjadi kesalahan saat memproses transfer massal', 'error');
     } finally {
       setIsBulkTransferring(false);
     }
   };
 
-  // Single Delete Handler
+  // Single Delete Handler (Verifikasi DB terlebih dahulu agar state UI selalu sinkron dengan Supabase)
   const handleDeleteItem = async () => {
-    if (!selectedItem) return;
+    if (!selectedItem || isDeletingSingle) return;
     const idToDelete = selectedItem.id_wms;
     const itemName = selectedItem.item_name || 'Item';
 
-    setWmsList(prev => prev.filter(item => item.id_wms !== idToDelete));
-    setSelectedIds(prev => prev.filter(id => id !== idToDelete));
-    setShowDeleteModal(false);
-    setShowDetailModal(false);
-    setShowFormModal(false);
-    showToast('Terhapus', `Data WMS ${idToDelete} (${itemName}) berhasil dihapus`, 'info');
-
-    if (isSupabaseConfigured) {
-      try {
-        const { error } = await supabase.from('data_wms').delete().eq('id_wms', idToDelete);
-
-        if (error) {
-          console.error('Error deleting from data_wms:', error);
-          showToast('Error Database', error.message, 'danger');
+    setIsDeletingSingle(true);
+    try {
+      const { deletedIds, failedError, rlsBlocked } = await deleteWmsRowsFromSupabase([idToDelete]);
+      if (deletedIds.includes(idToDelete)) {
+        setWmsList(prev => prev.filter(item => item.id_wms !== idToDelete));
+        setSelectedIds(prev => prev.filter(id => id !== idToDelete));
+        setShowDeleteModal(false);
+        setShowDetailModal(false);
+        setShowFormModal(false);
+        showToast('Terhapus', `Data WMS ${idToDelete} (${itemName}) berhasil dihapus di database & aplikasi`, 'info');
+      } else {
+        setShowDeleteModal(false);
+        if (rlsBlocked) {
+          setLastSupabaseError(
+            'Penghapusan data di tabel public.data_wms ditolak oleh Supabase (RLS policy DELETE belum aktif untuk role anon). Klik tombol "SQL Editor", salin skripnya, lalu jalankan (Run) di SQL Editor Supabase.'
+          );
         }
-      } catch (err: any) {
-        console.error('Database delete error:', err);
+        showToast(
+          'Gagal Hapus di Supabase',
+          failedError || 'Data masih ada di database Supabase dan tidak terhapus.',
+          'error'
+        );
       }
+    } finally {
+      setIsDeletingSingle(false);
     }
   };
 
-  // Bulk Delete (Khusus Role Admin - sama dengan Cek Fisik Pemusnahan)
+  // Bulk Delete (Khusus Role Admin — Verifikasi DB & Progress Bar agar tidak terputus sebelum selesai)
   const handleBulkDelete = async () => {
     if (!isSuperAdmin) {
-      showToast('Akses Ditolak', 'Aksi hapus massal hanya dapat dilakukan oleh Admin!', 'danger');
+      showToast('Akses Ditolak', 'Aksi hapus massal hanya dapat dilakukan oleh Admin!', 'error');
       return;
     }
     if (selectedIds.length === 0) {
@@ -1509,23 +1783,55 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
     const count = selectedIds.length;
     showConfirm({
       title: 'Hapus Massal Data WMS',
-      message: `Apakah Anda yakin ingin menghapus ${count} data WMS terpilih secara permanen?`,
+      message: `Apakah Anda yakin ingin menghapus ${count} data WMS terpilih secara permanen dari database Supabase?`,
       confirmText: `Ya, Hapus ${count} Data`,
       cancelText: 'Batal',
       type: 'danger',
       onConfirm: async () => {
         const idsToDelete = [...selectedIds];
-        setWmsList(prev => prev.filter(item => !idsToDelete.includes(item.id_wms)));
-        setSelectedIds([]);
+        setBulkDeleteProgress({
+          isDeleting: true,
+          current: 0,
+          total: idsToDelete.length,
+          percentage: 0
+        });
 
-        if (isSupabaseConfigured) {
-          try {
-            await supabase.from('data_wms').delete().in('id_wms', idsToDelete);
-          } catch (e) {
-            console.error('Error deleting from Supabase:', e);
+        try {
+          const { deletedIds, failedError, rlsBlocked } = await deleteWmsRowsFromSupabase(
+            idsToDelete,
+            (current, total, percentage) => {
+              setBulkDeleteProgress({
+                isDeleting: true,
+                current,
+                total,
+                percentage
+              });
+            }
+          );
+
+          if (deletedIds.length > 0) {
+            const deletedSet = new Set(deletedIds);
+            setWmsList(prev => prev.filter(item => !deletedSet.has(item.id_wms)));
+            setSelectedIds(prev => prev.filter(id => !deletedSet.has(id)));
           }
+
+          if (failedError || rlsBlocked || deletedIds.length < idsToDelete.length) {
+            if (rlsBlocked) {
+              setLastSupabaseError(
+                'Penghapusan data di tabel public.data_wms ditolak oleh Supabase (RLS policy DELETE belum aktif untuk role anon). Klik tombol "SQL Editor", salin skripnya, lalu jalankan (Run) di SQL Editor Supabase.'
+              );
+            }
+            showToast(
+              deletedIds.length === 0 ? 'Gagal Hapus di Database' : 'Hapus Massal Sebagian Gagal',
+              `${deletedIds.length} dari ${count} data terhapus di database. ${failedError || 'Sebagian data gagal dihapus.'}`,
+              'error'
+            );
+          } else {
+            showToast('Hapus Massal Sukses', `${deletedIds.length} data WMS berhasil dihapus di database Supabase & semua perangkat`, 'success');
+          }
+        } finally {
+          setBulkDeleteProgress({ isDeleting: false, current: 0, total: 0, percentage: 0 });
         }
-        showToast('Hapus Massal Sukses', `${count} data WMS berhasil dihapus`, 'success');
       }
     });
   };
@@ -2381,6 +2687,7 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
       };
     });
 
+    finalRows.forEach(item => recentlyDeletedAtRef.current.delete(item.id_wms));
     setWmsList(prev => {
       const existingMap = new Map(prev.map(p => [p.id_wms, p]));
       finalRows.forEach(item => existingMap.set(item.id_wms, item));
@@ -2589,6 +2896,7 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
       };
     });
 
+    finalRows.forEach(item => recentlyDeletedAtRef.current.delete(item.id_wms));
     setWmsList(prev => {
       const existingMap = new Map(prev.map(p => [p.id_wms, p]));
       finalRows.forEach(item => existingMap.set(item.id_wms, item));
@@ -3981,19 +4289,61 @@ export function WmsModule({ onDataTransferred }: WmsModuleProps) {
               <div className="flex items-center justify-center gap-2 pt-2">
                 <button
                   type="button"
+                  disabled={isDeletingSingle}
                   onClick={() => setShowDeleteModal(false)}
-                  className="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 font-bold hover:bg-slate-100 cursor-pointer text-xs transition-colors"
+                  className="px-4 py-2 rounded-xl border border-slate-300 text-slate-700 font-bold hover:bg-slate-100 cursor-pointer text-xs transition-colors disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   Batal
                 </button>
                 <button
                   type="button"
+                  disabled={isDeletingSingle}
                   onClick={handleDeleteItem}
-                  className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-white font-black shadow-md cursor-pointer text-xs flex items-center gap-1.5 transition-colors"
+                  className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 active:bg-rose-800 text-white font-black shadow-md cursor-pointer text-xs flex items-center gap-1.5 transition-colors disabled:opacity-60 disabled:cursor-not-allowed"
                 >
-                  <Trash2 size={13} />
-                  <span>Ya, Hapus Data</span>
+                  {isDeletingSingle ? <RefreshCw size={13} className="animate-spin" /> : <Trash2 size={13} />}
+                  <span>{isDeletingSingle ? 'Menghapus...' : 'Ya, Hapus Data'}</span>
                 </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* ========================================================================= */}
+      {/* MODAL: PROGRESS HAPUS MASSAL DATABASE SUPABASE */}
+      {/* ========================================================================= */}
+      {bulkDeleteProgress.isDeleting &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="fixed inset-0 z-[99999] flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-xs">
+            <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md p-6 space-y-4">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-600 flex items-center justify-center shrink-0">
+                  <RefreshCw size={20} className="animate-spin" />
+                </div>
+                <div className="min-w-0">
+                  <h3 className="text-sm font-black text-slate-800 m-0">Menghapus Data di Database...</h3>
+                  <p className="text-xs text-slate-500 m-0 mt-0.5">
+                    Jangan tutup atau refresh halaman sampai proses selesai.
+                  </p>
+                </div>
+              </div>
+
+              <div className="space-y-1.5">
+                <div className="flex items-center justify-between text-xs font-bold text-slate-700 tabular-nums">
+                  <span>
+                    {bulkDeleteProgress.current.toLocaleString('id-ID')} /{' '}
+                    {bulkDeleteProgress.total.toLocaleString('id-ID')} baris
+                  </span>
+                  <span className="text-rose-600">{bulkDeleteProgress.percentage}%</span>
+                </div>
+                <div className="w-full h-2.5 bg-slate-100 rounded-full overflow-hidden border border-slate-200">
+                  <div
+                    className="h-full bg-rose-600 transition-all duration-200"
+                    style={{ width: `${bulkDeleteProgress.percentage}%` }}
+                  />
+                </div>
               </div>
             </div>
           </div>,
