@@ -22,21 +22,36 @@ import {
 import { Html5Qrcode, Html5QrcodeSupportedFormats } from 'html5-qrcode';
 import { WmsItem } from '../../../types';
 
-export interface WmsLpnScanOutcome {
+export interface LpnScannableItem {
+  id_wms?: string;
+  id_penyiapan?: string;
+  id_cek_fisik?: string;
+  item_code: string;
+  item_name: string;
+  location?: string;
+  last_qty?: number;
+  uom?: string;
+  batch?: string;
+  lpn_serial_number?: string;
+  status?: string;
+}
+
+export interface WmsLpnScanOutcome<T extends LpnScannableItem = WmsItem> {
   updatedCount: number;
   alreadyAdaCount: number;
   updatedIds: string[];
-  matchedItems: WmsItem[];
+  matchedItems: T[];
   query: string;
 }
 
-interface WmsLpnScannerModalProps {
+interface WmsLpnScannerModalProps<T extends LpnScannableItem = WmsItem> {
   isOpen: boolean;
   onClose: () => void;
-  wmsList: WmsItem[];
-  onScanMatchedLpn: (rawText: string, matchedItems: WmsItem[]) => Promise<WmsLpnScanOutcome>;
+  wmsList: T[];
+  onScanMatchedLpn: (rawText: string, matchedItems: T[]) => Promise<WmsLpnScanOutcome<T>>;
   onApplySearchFilter?: (query: string) => void;
-  onOpenDetail?: (item: WmsItem) => void;
+  onOpenDetail?: (item: T) => void;
+  moduleLabel?: string;
 }
 
 interface RecentLpnScanEntry {
@@ -63,14 +78,15 @@ const SUPPORTED_LPN_FORMATS = [
   Html5QrcodeSupportedFormats.CODABAR
 ];
 
-export function WmsLpnScannerModal({
+export function WmsLpnScannerModal<T extends LpnScannableItem = WmsItem>({
   isOpen,
   onClose,
   wmsList,
   onScanMatchedLpn,
   onApplySearchFilter,
-  onOpenDetail
-}: WmsLpnScannerModalProps) {
+  onOpenDetail,
+  moduleLabel = 'WMS'
+}: WmsLpnScannerModalProps<T>) {
   const [activeTab, setActiveTab] = useState<'camera' | 'upload' | 'manual'>('camera');
   const [cameras, setCameras] = useState<Array<{ id: string; label: string }>>([]);
   const [selectedCameraId, setSelectedCameraId] = useState<string>('');
@@ -82,7 +98,7 @@ export function WmsLpnScannerModal({
   const [manualInput, setManualInput] = useState('');
   const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
 
-  const [scanOutcome, setScanOutcome] = useState<WmsLpnScanOutcome | null>(null);
+  const [scanOutcome, setScanOutcome] = useState<WmsLpnScanOutcome<T> | null>(null);
   const [hasScanned, setHasScanned] = useState(false);
   const [recentScans, setRecentScans] = useState<RecentLpnScanEntry[]>([]);
 
@@ -93,8 +109,8 @@ export function WmsLpnScannerModal({
   const lastDecodedCooldownRef = useRef<{ text: string; time: number }>({ text: '', time: 0 });
   const isHandlingDecodeRef = useRef(false);
 
-  // Keep latest wmsList & callback in refs so active Html5Qrcode camera stream always reads fresh state
-  const wmsListRef = useRef<WmsItem[]>(wmsList);
+  // Keep latest list & callback in refs so active Html5Qrcode camera stream always reads fresh state
+  const wmsListRef = useRef<T[]>(wmsList);
   wmsListRef.current = wmsList;
 
   const onScanMatchedLpnRef = useRef(onScanMatchedLpn);
@@ -206,8 +222,11 @@ export function WmsLpnScannerModal({
       if (partialLpnMatches.length > 0) return partialLpnMatches;
     }
 
-    // 3. Exact ID WMS match
-    const idMatches = list.filter(item => (item.id_wms || '').trim().toLowerCase() === rawLower);
+    // 3. Exact Primary ID match
+    const idMatches = list.filter(item => {
+      const itemId = (item.id_wms || item.id_penyiapan || item.id_cek_fisik || '').trim().toLowerCase();
+      return Boolean(itemId) && itemId === rawLower;
+    });
     if (idMatches.length > 0) return idMatches;
 
     // 4. Structured SKU + Batch fallback (only when explicitly structured in QR)
@@ -515,7 +534,7 @@ export function WmsLpnScannerModal({
             </div>
             <div className="min-w-0">
               <h3 className="text-sm font-black tracking-tight truncate m-0">
-                Scan LPN WMS — Otomatis Status Ada
+                Scan LPN {moduleLabel} — Otomatis Status Ada
               </h3>
               <p className="text-[11px] text-slate-300 truncate m-0">
                 Pindai QR / Barcode SN/LPN untuk mencari item dan mengubah status ke Ada
@@ -754,9 +773,9 @@ export function WmsLpnScannerModal({
               {/* Matched Rows List */}
               {scanOutcome.matchedItems.length > 0 && (
                 <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
-                  {scanOutcome.matchedItems.map(item => (
+                  {scanOutcome.matchedItems.map((item, idx) => (
                     <div
-                      key={item.id_wms}
+                      key={item.id_wms || item.id_penyiapan || item.id_cek_fisik || `${item.item_code}-${idx}`}
                       className="p-2.5 rounded-lg bg-white border border-slate-200 flex items-center justify-between gap-2"
                     >
                       <div className="min-w-0 space-y-0.5">
@@ -815,7 +834,7 @@ export function WmsLpnScannerModal({
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-cyan-600 hover:bg-cyan-700 text-white text-xs font-bold transition-colors cursor-pointer"
                   >
                     <Search size={12} />
-                    <span>Tampilkan di Tabel WMS</span>
+                    <span>Tampilkan di Tabel {moduleLabel}</span>
                   </button>
                 )}
               </div>

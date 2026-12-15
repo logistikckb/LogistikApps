@@ -15,6 +15,7 @@ import {
   Clock,
   Filter,
   Eye,
+  EyeOff,
   Edit2,
   Trash2,
   Database,
@@ -62,7 +63,8 @@ import {
   Settings,
   ExternalLink,
   CloudUpload,
-  Server
+  Server,
+  ScanLine
 } from 'lucide-react';
 import Fuse from 'fuse.js';
 import QRCode from 'qrcode';
@@ -72,6 +74,7 @@ import { useNotification } from '../../context/NotificationContext';
 import { PenyiapanItem, DataBarang } from '../../types';
 import { getEdIsoDateString, matchesRakLocation, isRakSearchQuery } from '../../utils/logisticsCalculations';
 import { fuzzySearchDataBarang } from '../../utils/fuseSearch';
+import { WmsLpnScannerModal, WmsLpnScanOutcome } from './wms/WmsLpnScannerModal';
 
 // Reusable high-speed Collator for Indonesian text & numeric comparison
 const idCollator = new Intl.Collator('id-ID', { numeric: true, sensitivity: 'base' });
@@ -197,6 +200,8 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
   const [showDeleteModal, setShowDeleteModal] = useState(false);
   const [showExcelModal, setShowExcelModal] = useState(false);
   const [excelUploadTujuan, setExcelUploadTujuan] = useState<string>('');
+  const [showLpnColumn, setShowLpnColumn] = useState<boolean>(true);
+  const [showLpnScannerModal, setShowLpnScannerModal] = useState<boolean>(false);
   
   // Copy-Paste from Excel State (Akses Role User & Admin)
   const [showPasteModal, setShowPasteModal] = useState(false);
@@ -223,6 +228,16 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
   const [formData, setFormData] = useState<Partial<PenyiapanItem>>({});
   const [qrCodeDataUrl, setQrCodeDataUrl] = useState<string>('');
 
+  // Quick QR Code Modal State (when clicking SN / LPN cell in table)
+  const [qrModalItem, setQrModalItem] = useState<PenyiapanItem | null>(null);
+  const [qrModalDataUrl, setQrModalDataUrl] = useState<string>('');
+  const [isGeneratingQr, setIsGeneratingQr] = useState<boolean>(false);
+  const [qrModalError, setQrModalError] = useState<string | null>(null);
+  const [qrCopied, setQrCopied] = useState<boolean>(false);
+  const [qrModalWasAlreadyScanned, setQrModalWasAlreadyScanned] = useState<boolean>(false);
+  const [qrModalPrevStatus, setQrModalPrevStatus] = useState<string>('');
+  const qrCopyTimeoutRef = useRef<number | null>(null);
+
   // Generate QR Code dynamically when LPN / Serial Number changes
   useEffect(() => {
     const rawVal = formData.lpn_serial_number?.trim();
@@ -245,6 +260,66 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
         setQrCodeDataUrl('');
       });
   }, [formData.lpn_serial_number]);
+
+  // Generate high-contrast QR Code when user clicks SN / LPN cell in table
+  useEffect(() => {
+    const rawVal = qrModalItem?.lpn_serial_number?.trim();
+    if (!qrModalItem || !rawVal || rawVal === '-') {
+      setQrModalDataUrl('');
+      setIsGeneratingQr(false);
+      setQrModalError(null);
+      return;
+    }
+
+    let isCancelled = false;
+    setIsGeneratingQr(true);
+    setQrModalError(null);
+
+    QRCode.toDataURL(rawVal, {
+      width: 512,
+      margin: 2,
+      errorCorrectionLevel: 'M',
+      color: { dark: '#0f172a', light: '#ffffff' }
+    })
+      .then((url: string) => {
+        if (!isCancelled) {
+          setQrModalDataUrl(url);
+          setIsGeneratingQr(false);
+        }
+      })
+      .catch((err: any) => {
+        console.warn('Gagal membuat QR Code SN / LPN:', err);
+        if (!isCancelled) {
+          setQrModalDataUrl('');
+          setQrModalError('Gagal menghasilkan gambar QR Code untuk kode ini.');
+          setIsGeneratingQr(false);
+        }
+      });
+
+    return () => {
+      isCancelled = true;
+    };
+  }, [qrModalItem]);
+
+  useEffect(() => {
+    if (!qrModalItem) return;
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setQrModalItem(null);
+        setQrCopied(false);
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [qrModalItem]);
+
+  useEffect(() => {
+    return () => {
+      if (qrCopyTimeoutRef.current !== null) {
+        window.clearTimeout(qrCopyTimeoutRef.current);
+      }
+    };
+  }, []);
 
   // Searchable Autocomplete States for Form
   const [barangSearchText, setBarangSearchText] = useState('');
@@ -1731,6 +1806,197 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
       }
     }
   };
+
+  const handleCloseQrModal = useCallback(() => {
+    setQrModalItem(null);
+    setQrCopied(false);
+    setQrModalWasAlreadyScanned(false);
+  }, []);
+
+  const handleCopyQrLpn = useCallback(async () => {
+    const rawVal = qrModalItem?.lpn_serial_number?.trim();
+    if (!rawVal) return;
+
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(rawVal);
+      } else {
+        const textarea = document.createElement('textarea');
+        textarea.value = rawVal;
+        textarea.style.position = 'fixed';
+        textarea.style.opacity = '0';
+        document.body.appendChild(textarea);
+        textarea.focus();
+        textarea.select();
+        document.execCommand('copy');
+        document.body.removeChild(textarea);
+      }
+      setQrCopied(true);
+      if (qrCopyTimeoutRef.current !== null) {
+        window.clearTimeout(qrCopyTimeoutRef.current);
+      }
+      qrCopyTimeoutRef.current = window.setTimeout(() => {
+        setQrCopied(false);
+      }, 2000);
+      showToast('SN / LPN Disalin', `Kode "${rawVal}" berhasil disalin ke clipboard`, 'success');
+    } catch {
+      showToast('Gagal Menyalin', 'Browser tidak mengizinkan akses clipboard secara otomatis.', 'warning');
+    }
+  }, [qrModalItem, showToast]);
+
+  const handleDownloadQrPng = useCallback(() => {
+    const rawVal = qrModalItem?.lpn_serial_number?.trim();
+    if (!rawVal || !qrModalDataUrl) return;
+
+    const safeFileName = rawVal.replace(/[^a-zA-Z0-9._-]+/g, '_').slice(0, 80) || 'SN_LPN';
+    const link = document.createElement('a');
+    link.href = qrModalDataUrl;
+    link.download = `QR_${safeFileName}.png`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    showToast('QR Code Diunduh', `File QR_${safeFileName}.png berhasil diunduh`, 'success');
+  }, [qrModalItem, qrModalDataUrl, showToast]);
+
+  const handleOpenQrModal = (item: PenyiapanItem) => {
+    const rawVal = item.lpn_serial_number?.trim();
+    if (!rawVal || rawVal === '-') return;
+
+    const alreadyScanned = (item.status || '').trim().toLowerCase() === 'ada';
+    const previousStatus = item.status || '';
+
+    setQrCopied(false);
+    setQrModalWasAlreadyScanned(alreadyScanned);
+    setQrModalPrevStatus(previousStatus);
+
+    if (alreadyScanned) {
+      setQrModalItem(item);
+      showToast(
+        'Sudah Pernah Discan',
+        `SN / LPN "${rawVal}" sudah berstatus Ada sebelumnya (cegah double scan)`,
+        'warning'
+      );
+      return;
+    }
+
+    const nowIso = new Date().toISOString();
+    setQrModalItem({ ...item, status: 'Ada', updated_at: nowIso });
+    handleUpdateStatus(item, 'Ada');
+    showToast(
+      'SN / LPN Ditandai Sudah Scan',
+      `Status "${rawVal}" otomatis diperbarui menjadi Ada`,
+      'success'
+    );
+  };
+
+  const handleRevertQrScan = () => {
+    if (!qrModalItem) return;
+    const revertStatus = qrModalWasAlreadyScanned ? '' : qrModalPrevStatus;
+    handleUpdateStatus(qrModalItem, revertStatus);
+    setQrModalItem(null);
+    setQrCopied(false);
+    setQrModalWasAlreadyScanned(false);
+    showToast(
+      'Tanda Scan Dibatalkan',
+      `Status dikembalikan ke "${revertStatus || 'Belum Ada Status'}" dan tanda scan dihapus`,
+      'info'
+    );
+  };
+
+  // Scan LPN from Camera / Barcode Pistol / Image -> Find LPN items & automatically set status to 'Ada'
+  const handleScanMatchedLpn = useCallback(
+    async (rawText: string, matchedItems: PenyiapanItem[]): Promise<WmsLpnScanOutcome<PenyiapanItem>> => {
+      const displayQuery = matchedItems[0]?.lpn_serial_number?.trim() || rawText.trim();
+
+      if (matchedItems.length === 0) {
+        showToast('LPN Tidak Ditemukan', `SN / LPN "${rawText.trim()}" tidak ditemukan di daftar Penyiapan.`, 'warning');
+        return {
+          updatedCount: 0,
+          alreadyAdaCount: 0,
+          updatedIds: [],
+          matchedItems: [],
+          query: rawText.trim()
+        };
+      }
+
+      const itemsToUpdate = matchedItems.filter(item => (item.status || '').trim().toLowerCase() !== 'ada');
+      const alreadyAdaCount = matchedItems.length - itemsToUpdate.length;
+
+      if (itemsToUpdate.length === 0) {
+        showToast(
+          'Sudah Pernah Discan',
+          `SN / LPN "${displayQuery}" sudah berstatus Ada (${alreadyAdaCount} item).`,
+          'warning'
+        );
+        return {
+          updatedCount: 0,
+          alreadyAdaCount,
+          updatedIds: [],
+          matchedItems,
+          query: displayQuery
+        };
+      }
+
+      const nowIso = new Date().toISOString();
+      const operatorName = currentUser?.nama || 'Operator';
+      const idsToUpdate = itemsToUpdate.map(item => item.id_penyiapan);
+      const idSet = new Set(idsToUpdate);
+
+      setPenyiapanList(prev =>
+        prev.map(item =>
+          idSet.has(item.id_penyiapan)
+            ? { ...item, status: 'Ada', tanggal_update: nowIso, updated_at: nowIso, user_input: operatorName }
+            : item
+        )
+      );
+
+      if (isSupabaseConfigured) {
+        try {
+          let { error } = await supabase
+            .from('data_penyiapan')
+            .update({ status: 'Ada', tanggal_update: nowIso, updated_at: nowIso, user_input: operatorName })
+            .in('id_penyiapan', idsToUpdate);
+
+          if (error) {
+            const retry = await supabase
+              .from('data_penyiapan')
+              .update({ status: 'Ada', updated_at: nowIso })
+              .in('id_penyiapan', idsToUpdate);
+            error = retry.error;
+          }
+
+          if (error) {
+            console.error('Error updating scanned LPN status in penyiapan:', error);
+            showToast('Gagal Sinkron Database', `Status lokal diubah ke Ada, namun gagal simpan ke server: ${error.message}`, 'warning');
+          }
+        } catch (err: any) {
+          console.error('Error syncing scanned LPN in penyiapan:', err);
+          showToast('Gagal Sinkron Database', err?.message || 'Koneksi ke server bermasalah', 'warning');
+        }
+      }
+
+      const updatedMatchedItems = matchedItems.map(item =>
+        idSet.has(item.id_penyiapan)
+          ? { ...item, status: 'Ada', tanggal_update: nowIso, updated_at: nowIso, user_input: operatorName }
+          : item
+      );
+
+      showToast(
+        'Scan LPN Berhasil',
+        `${itemsToUpdate.length} item LPN "${displayQuery}" otomatis diubah ke status Ada`,
+        'success'
+      );
+
+      return {
+        updatedCount: itemsToUpdate.length,
+        alreadyAdaCount,
+        updatedIds: idsToUpdate,
+        matchedItems: updatedMatchedItems,
+        query: displayQuery
+      };
+    },
+    [currentUser?.nama, showToast]
+  );
 
   // Inline Cell Update directly from Table in Penyiapan (Location, Qty, Expired Date, Note, Batch, etc.)
   const handleInlineCellUpdate = async (item: PenyiapanItem, field: keyof PenyiapanItem, newValue: any) => {
@@ -3443,6 +3709,17 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
             <span>Upload Excel</span>
           </button>
 
+          {/* Scan LPN (Kamera / Barcode Pistol -> Otomatis Ubah Status ke Ada) */}
+          <button
+            type="button"
+            onClick={() => setShowLpnScannerModal(true)}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-black shadow-2xs transition-all cursor-pointer whitespace-nowrap shrink-0"
+            title="Scan QR / Barcode SN/LPN untuk cari item dan otomatis ubah status ke Ada"
+          >
+            <ScanLine size={14} className="text-cyan-400" />
+            <span>Scan LPN</span>
+          </button>
+
           {/* Download Template Excel */}
           <button
             onClick={downloadExcelTemplate}
@@ -3518,45 +3795,57 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
       {/* SEARCH BAR & DYNAMIC FILTERS */}
       {/* ========================================================================= */}
       <div className="p-2 sm:p-2.5 rounded-xl bg-white border border-slate-200/80 shadow-2xs space-y-1.5">
-        {/* Search Input with Voice Search Recognition */}
-        <div className="relative flex items-center">
-          <Search size={14} className="absolute left-2.5 text-slate-400 pointer-events-none" />
-          <input
-            type="text"
-            value={searchQuery}
-            onChange={(e) => {
-              setSearchQuery(e.target.value);
-              setCurrentPage(1);
-            }}
-            placeholder="Cari Item Code, Item Name, Batch, LPN, Lokasi, SLOC, Petugas Tally..."
-            className="w-full pl-8 pr-20 py-1.5 rounded-lg border border-slate-300 bg-slate-50/70 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-800 text-xs font-medium transition-all"
-          />
+        {/* Search Input with Voice Search Recognition & Quick Scan LPN */}
+        <div className="flex items-center gap-1.5">
+          <div className="relative flex-1 flex items-center">
+            <Search size={14} className="absolute left-2.5 text-slate-400 pointer-events-none" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                setCurrentPage(1);
+              }}
+              placeholder="Cari SN/LPN, Item Code, Item Name, Batch, Lokasi, SLOC, Petugas Tally..."
+              className="w-full pl-8 pr-20 py-1.5 rounded-lg border border-slate-300 bg-slate-50/70 focus:bg-white focus:outline-none focus:ring-2 focus:ring-blue-800 text-xs font-medium transition-all"
+            />
 
-          <div className="absolute right-1.5 flex items-center gap-1">
-            {searchQuery && (
+            <div className="absolute right-1.5 flex items-center gap-1">
+              {searchQuery && (
+                <button
+                  onClick={() => setSearchQuery('')}
+                  className="p-1 rounded-md text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
+                  title="Hapus pencarian"
+                >
+                  <X size={13} />
+                </button>
+              )}
+
+              {/* Speech to Text Microphone for Table Search */}
               <button
-                onClick={() => setSearchQuery('')}
-                className="p-1 rounded-md text-slate-400 hover:text-slate-600 hover:bg-slate-100 cursor-pointer"
-                title="Hapus pencarian"
+                type="button"
+                onClick={toggleSpeechToTextSearch}
+                className={`p-1 rounded-md text-xs font-bold transition-all flex items-center gap-1 cursor-pointer ${
+                  isListeningSearch
+                    ? 'bg-rose-500 text-white animate-pulse'
+                    : 'bg-blue-50 text-blue-900 hover:bg-blue-100'
+                }`}
+                title="Pencarian Suara (Speech to Text)"
               >
-                <X size={13} />
+                {isListeningSearch ? <MicOff size={13} /> : <Mic size={13} />}
               </button>
-            )}
-
-            {/* Speech to Text Microphone for Table Search */}
-            <button
-              type="button"
-              onClick={toggleSpeechToTextSearch}
-              className={`p-1 rounded-md text-xs font-bold transition-all flex items-center gap-1 cursor-pointer ${
-                isListeningSearch
-                  ? 'bg-rose-500 text-white animate-pulse'
-                  : 'bg-blue-50 text-blue-900 hover:bg-blue-100'
-              }`}
-              title="Pencarian Suara (Speech to Text)"
-            >
-              {isListeningSearch ? <MicOff size={13} /> : <Mic size={13} />}
-            </button>
+            </div>
           </div>
+
+          <button
+            type="button"
+            onClick={() => setShowLpnScannerModal(true)}
+            className="inline-flex lg:hidden items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-black shadow-2xs transition-colors cursor-pointer whitespace-nowrap shrink-0"
+            title="Scan QR / Barcode SN/LPN otomatis set Ada"
+          >
+            <ScanLine size={14} className="text-cyan-400" />
+            <span>Scan LPN</span>
+          </button>
         </div>
 
         {/* Speech Recognition Feedback Banner */}
@@ -4019,7 +4308,31 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {/* Button Hide / Unhide Kolom SN/LPN */}
+            <button
+              type="button"
+              onClick={() => setShowLpnColumn(prev => !prev)}
+              className={`inline-flex items-center gap-1 px-2 py-1 rounded-md border text-[11px] font-bold transition-all cursor-pointer whitespace-nowrap ${
+                showLpnColumn
+                  ? 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
+                  : 'bg-amber-50 hover:bg-amber-100 text-amber-800 border-amber-300'
+              }`}
+              title={showLpnColumn ? 'Sembunyikan kolom SN/LPN pada tabel' : 'Tampilkan kembali kolom SN/LPN pada tabel'}
+            >
+              {showLpnColumn ? (
+                <>
+                  <EyeOff size={12} className="text-slate-500" />
+                  <span>Hide SN/LPN</span>
+                </>
+              ) : (
+                <>
+                  <Eye size={12} className="text-amber-700" />
+                  <span>Unhide SN/LPN</span>
+                </>
+              )}
+            </button>
+
             <span className="text-[10px] text-slate-500">Tampilkan:</span>
             <select
               value={rowsPerPage}
@@ -4127,6 +4440,22 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
                     )}
                   </div>
                 </th>
+                {showLpnColumn && (
+                  <th onClick={() => handleSort('lpn_serial_number')} className={`px-2.5 py-1.5 cursor-pointer hover:bg-slate-200/80 transition-colors ${sortField === 'lpn_serial_number' ? 'bg-cyan-50/80 text-cyan-950 font-black' : ''}`}>
+                    <div className="flex items-center gap-1">
+                      <span>SN / LPN</span>
+                      {sortField === 'lpn_serial_number' ? (
+                        sortOrder === 'asc' ? (
+                          <ArrowUp size={12} className="text-cyan-700 font-black" />
+                        ) : (
+                          <ArrowDown size={12} className="text-cyan-700 font-black" />
+                        )
+                      ) : (
+                        <ArrowUpDown size={11} className="text-slate-400" />
+                      )}
+                    </div>
+                  </th>
+                )}
                 <th onClick={() => handleSort('batch')} className={`px-2.5 py-1.5 cursor-pointer hover:bg-slate-200/80 transition-colors ${sortField === 'batch' ? 'bg-slate-200/80 text-slate-950 font-black' : ''}`}>
                   <div className="flex items-center gap-1">
                     <span>Batch</span>
@@ -4188,7 +4517,7 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
             <tbody className="divide-y divide-slate-200/70">
               {isLoading && penyiapanList.length === 0 ? (
                 <tr>
-                  <td colSpan={isLocationFiltered ? 9 : 10} className="p-6 text-center text-slate-500 font-bold">
+                  <td colSpan={(isLocationFiltered ? 9 : 10) + (showLpnColumn ? 1 : 0)} className="p-6 text-center text-slate-500 font-bold">
                     <div className="flex items-center justify-center gap-2">
                       <RefreshCw size={16} className="animate-spin text-blue-900" />
                       <span>Memuat data penyiapan dari database...</span>
@@ -4197,7 +4526,7 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
                 </tr>
               ) : paginatedData.length === 0 ? (
                 <tr>
-                  <td colSpan={isLocationFiltered ? 9 : 10} className="p-6 text-center text-slate-500">
+                  <td colSpan={(isLocationFiltered ? 9 : 10) + (showLpnColumn ? 1 : 0)} className="p-6 text-center text-slate-500">
                     <div className="flex flex-col items-center justify-center gap-1.5">
                       <Boxes size={28} className="text-slate-300" />
                       <span className="font-extrabold text-slate-700 text-xs">Belum Ada Data Penyiapan</span>
@@ -4343,6 +4672,52 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
                           </span>
                         </div>
                       </td>
+
+                      {/* SN / LPN (Klik untuk tampilkan QR Code & tandai Sudah Scan -> Status Ada) */}
+                      {showLpnColumn && (() => {
+                        const lpnTrimmed = item.lpn_serial_number?.trim() || '';
+                        const hasLpn = Boolean(lpnTrimmed && lpnTrimmed !== '-');
+                        return (
+                          <td
+                            className="px-2.5 py-1.5 font-mono text-slate-700 whitespace-nowrap"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            {hasLpn ? (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  handleOpenQrModal(item);
+                                }}
+                                title={
+                                  isAda
+                                    ? `Sudah discan (Status: Ada) — Klik untuk lihat ulang QR Code: ${lpnTrimmed}`
+                                    : `Belum discan — Klik untuk tampilkan QR Code & ubah status ke Ada: ${lpnTrimmed}`
+                                }
+                                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
+                                  isAda
+                                    ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300 focus-visible:ring-emerald-500'
+                                    : 'bg-slate-100 hover:bg-cyan-50 text-slate-800 hover:text-cyan-800 border-slate-200 hover:border-cyan-300 focus-visible:ring-cyan-500'
+                                }`}
+                              >
+                                {isAda ? (
+                                  <CheckCircle2 size={12} className="text-emerald-600 shrink-0" />
+                                ) : (
+                                  <QrCode size={12} className="text-slate-500 shrink-0" />
+                                )}
+                                <span>{lpnTrimmed}</span>
+                                {isAda && (
+                                  <span className="font-sans text-[10px] font-bold text-emerald-700 pl-1.5 ml-0.5 border-l border-emerald-300">
+                                    Sudah Scan
+                                  </span>
+                                )}
+                              </button>
+                            ) : (
+                              <span className="text-slate-400">-</span>
+                            )}
+                          </td>
+                        );
+                      })()}
 
                       {/* Batch (Direct inline cell editing) */}
                       <td
@@ -6692,6 +7067,201 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
         </div>
       , document.body)}
 
+      {/* ========================================================================= */}
+      {/* MODAL: QR CODE SN / LPN (DARI KLIK CELL TABEL PENYIAPAN) */}
+      {/* ========================================================================= */}
+      {qrModalItem &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            className="fixed inset-0 z-[9999] flex items-center justify-center p-4 bg-slate-900/60 backdrop-blur-xs animate-fade-in"
+            onClick={handleCloseQrModal}
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="qr-penyiapan-sn-lpn-modal-title"
+          >
+            <div
+              className="bg-white rounded-2xl shadow-2xl border border-slate-200 w-full max-w-md overflow-hidden"
+              onClick={e => e.stopPropagation()}
+            >
+              {/* Header */}
+              <div className="px-5 py-3.5 bg-slate-800 text-white flex items-center justify-between gap-3">
+                <div className="flex items-center gap-2 min-w-0">
+                  <QrCode size={18} className="text-cyan-400 shrink-0" />
+                  <h3 id="qr-penyiapan-sn-lpn-modal-title" className="text-sm font-bold tracking-tight truncate m-0">
+                    QR Code SN / LPN Penyiapan
+                  </h3>
+                </div>
+                <button
+                  type="button"
+                  onClick={handleCloseQrModal}
+                  aria-label="Tutup modal QR Code"
+                  className="p-1.5 rounded-lg text-slate-300 hover:text-white hover:bg-white/10 transition-colors cursor-pointer shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-400"
+                >
+                  <X size={16} />
+                </button>
+              </div>
+
+              {/* Body */}
+              <div className="p-5 space-y-4">
+                {qrModalWasAlreadyScanned ? (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-900 flex items-start justify-between gap-3 text-xs">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <AlertTriangle size={15} className="text-amber-600 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <div className="font-bold">Sudah Pernah Discan</div>
+                        <p className="text-[11px] text-amber-800 m-0 mt-0.5 leading-snug">
+                          Status item ini sudah <span className="font-bold">Ada</span>. Pastikan tidak terjadi double scan.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleRevertQrScan}
+                      className="text-[11px] font-semibold text-amber-800 hover:text-amber-950 underline whitespace-nowrap shrink-0 cursor-pointer"
+                      title="Hapus tanda scan dan kembalikan status"
+                    >
+                      Reset Status
+                    </button>
+                  </div>
+                ) : (
+                  <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-900 flex items-start justify-between gap-3 text-xs">
+                    <div className="flex items-start gap-2 min-w-0">
+                      <CheckCircle2 size={15} className="text-emerald-600 shrink-0 mt-0.5" />
+                      <div className="min-w-0">
+                        <div className="font-bold">Sudah Discan · Status: Ada</div>
+                        <p className="text-[11px] text-emerald-800 m-0 mt-0.5 leading-snug">
+                          Kolom status otomatis diperbarui menjadi <span className="font-bold">Ada</span>.
+                        </p>
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={handleRevertQrScan}
+                      className="text-[11px] font-semibold text-emerald-800 hover:text-emerald-950 underline whitespace-nowrap shrink-0 cursor-pointer"
+                      title="Batalkan tanda scan jika tidak sengaja diklik"
+                    >
+                      Batalkan
+                    </button>
+                  </div>
+                )}
+
+                <div className="flex flex-col items-center text-center">
+                  <div className="w-60 h-60 rounded-xl bg-white border border-slate-200 flex items-center justify-center p-3 shadow-2xs">
+                    {isGeneratingQr ? (
+                      <div className="flex flex-col items-center gap-2 text-slate-400 text-xs">
+                        <RefreshCw size={22} className="animate-spin text-cyan-600" />
+                        <span>Membuat QR Code...</span>
+                      </div>
+                    ) : qrModalError ? (
+                      <div className="flex flex-col items-center gap-2 text-rose-600 text-xs px-4">
+                        <AlertCircle size={22} />
+                        <span>{qrModalError}</span>
+                      </div>
+                    ) : qrModalDataUrl ? (
+                      <img
+                        src={qrModalDataUrl}
+                        alt={`QR Code untuk ${qrModalItem.lpn_serial_number}`}
+                        referrerPolicy="no-referrer"
+                        className="w-full h-full object-contain select-none"
+                      />
+                    ) : null}
+                  </div>
+
+                  <div className="mt-3 w-full">
+                    <div className="text-[11px] font-medium text-slate-500">SN / LPN</div>
+                    <div className="mt-0.5 font-mono text-base font-bold text-slate-900 tracking-wide break-all select-all">
+                      {qrModalItem.lpn_serial_number?.trim()}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="pt-4 border-t border-slate-200 space-y-2.5 text-xs">
+                  <div>
+                    <div className="text-[11px] text-slate-500">Nama Barang</div>
+                    <div className="font-semibold text-slate-900 leading-snug mt-0.5">{qrModalItem.item_name || '-'}</div>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-x-4 gap-y-2 pt-1">
+                    <div>
+                      <span className="text-slate-500">Kode SKU</span>
+                      <div className="font-mono tabular-nums font-semibold text-slate-800 mt-0.5">
+                        {qrModalItem.item_code || '-'}
+                      </div>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">Lokasi</span>
+                      <div className="font-semibold text-slate-800 mt-0.5">{qrModalItem.location || '-'}</div>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">Batch</span>
+                      <div className="font-mono tabular-nums font-semibold text-slate-800 mt-0.5">
+                        {qrModalItem.batch || '-'}
+                      </div>
+                    </div>
+                    <div>
+                      <span className="text-slate-500">Last Qty</span>
+                      <div className="font-mono tabular-nums font-semibold text-cyan-700 mt-0.5">
+                        {Number(qrModalItem.last_qty ?? 0).toLocaleString('id-ID')} {qrModalItem.uom || ''}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              {/* Footer Actions */}
+              <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleCopyQrLpn}
+                    className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500 ${
+                      qrCopied
+                        ? 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                        : 'bg-white hover:bg-slate-100 text-slate-700 border-slate-300'
+                    }`}
+                  >
+                    {qrCopied ? <Check size={14} /> : <Copy size={14} />}
+                    <span>{qrCopied ? 'Tersalin' : 'Salin SN / LPN'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleDownloadQrPng}
+                    disabled={!qrModalDataUrl || isGeneratingQr}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold bg-cyan-600 hover:bg-cyan-700 text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 disabled:opacity-50 disabled:cursor-not-allowed focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-cyan-500"
+                  >
+                    <Download size={14} />
+                    <span>Unduh PNG</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={handleCloseQrModal}
+                  className="px-4 py-2 rounded-lg text-xs font-semibold bg-slate-800 hover:bg-slate-900 text-white transition-colors cursor-pointer whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-500"
+                >
+                  Tutup
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
+      {/* MODAL PEMINDAI LPN PENYIAPAN (Kamera, Gambar & Barcode Pistol -> Otomatis Set Status Ada) */}
+      <WmsLpnScannerModal<PenyiapanItem>
+        isOpen={showLpnScannerModal}
+        onClose={() => setShowLpnScannerModal(false)}
+        wmsList={penyiapanList}
+        moduleLabel="Penyiapan"
+        onScanMatchedLpn={handleScanMatchedLpn}
+        onApplySearchFilter={q => {
+          setSearchQuery(q);
+          setCurrentPage(1);
+        }}
+        onOpenDetail={handleOpenEditModal}
+      />
     </div>
   );
 }
