@@ -7,7 +7,8 @@ import {
   ClipboardCheck,
   Flame,
   Package,
-  Warehouse
+  Warehouse,
+  Activity
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
@@ -17,6 +18,7 @@ export type ToolId =
   | 'menu-b' 
   | 'menu-admk'
   | 'menu-d' 
+  | 'menu-monitoring-penyiapan'
   | 'menu-e'
   | 'menu-g'
   | 'menu-wms';
@@ -125,6 +127,24 @@ export const TOOLS_LIST: ToolItem[] = [
       'Upload File Excel Massal Semua Role (20 Kolom Standar Logistik, Hapus Khusus Admin)',
       'Pencarian Cepat, Voice Search Speech-to-Text & Filter Kategori/SLoc/QC',
       'Export Laporan Excel (.xlsx) & Sinkronisasi Cloud Realtime'
+    ]
+  },
+  {
+    id: 'menu-monitoring-penyiapan',
+    title: 'Monitoring Penyiapan',
+    shortDesc: 'Pemantauan Pergerakan Status Belum Ada Status Menjadi Ada & Tidak dari Data Aktif Penyiapan',
+    category: 'Monitoring & Progres',
+    icon: Activity,
+    isReady: true,
+    requiresAdmin: false,
+    colorBg: 'bg-amber-50 text-amber-600 border border-amber-200/80',
+    colorBorder: 'border-amber-200',
+    colorIcon: 'text-amber-600',
+    plannedFeatures: [
+      'Hitung total baris aktif secara langsung dari tabel Penyiapan',
+      'Lacak pergerakan perubahan status dari kosong menjadi Ada dan Tidak',
+      'Ringkasan konversi per Tujuan, Kategori & SLoc tanpa riwayat aktivitas',
+      'Sinkronisasi cloud real-time dengan acuan awal yang dapat disetel ulang'
     ]
   },
   {

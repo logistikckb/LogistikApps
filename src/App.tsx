@@ -23,6 +23,7 @@ import { DatabaseMasterModule } from './components/logistics/DatabaseMasterModul
 import { IncomingModule } from './components/logistics/IncomingModule';
 import { AdmkModule } from './components/logistics/AdmkModule';
 import { PenyiapanModule } from './components/logistics/PenyiapanModule';
+import { MonitoringPenyiapanModule } from './components/logistics/MonitoringPenyiapanModule';
 import { PemusnahanModule } from './components/logistics/PemusnahanModule';
 import { InventoryModule } from './components/logistics/InventoryModule';
 import { WmsModule } from './components/logistics/WmsModule';
@@ -307,6 +308,10 @@ export default function App() {
                     <PenyiapanModule 
                       onNavigateToPemusnahan={() => handleOpenTool('menu-e')} 
                       onNavigateToInventory={() => handleOpenTool('menu-g')}
+                    />
+                  ) : activeToolId === 'menu-monitoring-penyiapan' ? (
+                    <MonitoringPenyiapanModule
+                      onNavigateToPenyiapan={() => handleOpenTool('menu-d')}
                     />
                   ) : activeToolId === 'menu-e' ? (
                     <PemusnahanModule onNavigateToPenyiapan={() => handleOpenTool('menu-d')} />
