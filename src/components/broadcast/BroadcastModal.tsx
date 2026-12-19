@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { BroadcastMessage } from '../../types';
 import { playBroadcastSound } from '../../utils/broadcastSound';
+import { formatBroadcastReply, parseBroadcastMessage } from '../../utils/broadcastFormat';
 import { useNotification } from '../../context/NotificationContext';
 import { useAuth } from '../../context/AuthContext';
 
@@ -91,6 +92,7 @@ export function BroadcastModal({
     return localStorage.getItem('broadcast_sender_name') || 'Pos Logistik';
   });
 
+  const [recipientName, setRecipientName] = useState<string>('');
   const [messageText, setMessageText] = useState<string>('');
   const [isSending, setIsSending] = useState<boolean>(false);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
@@ -105,10 +107,14 @@ export function BroadcastModal({
   }, [currentUser, isOpen]);
 
   useEffect(() => {
-    if (initialSenderName) {
-      setMessageText(`@${initialSenderName} `);
+    if (isOpen) {
+      setRecipientName(initialSenderName ? initialSenderName.trim() : '');
+      if (initialSenderName) {
+        setActiveTab('compose');
+        setMessageText('');
+      }
     }
-  }, [initialSenderName]);
+  }, [initialSenderName, isOpen]);
 
   if (!isOpen) return null;
 
@@ -128,9 +134,11 @@ export function BroadcastModal({
     try {
       localStorage.setItem('broadcast_sender_name', senderName.trim());
 
+      const formattedMessage = formatBroadcastReply(messageText, recipientName);
+
       await onSend({
         sender_name: senderName.trim(),
-        message: messageText.trim(),
+        message: formattedMessage,
         category: 'info',
         device_info: navigator.userAgent.includes('Mobile') ? 'HP' : 'PC'
       });
@@ -141,6 +149,7 @@ export function BroadcastModal({
 
       showToast('Terkirim!', 'Pesan siaran berhasil dikirim ke seluruh perangkat.', 'success');
       setMessageText('');
+      setRecipientName('');
       setActiveTab('history');
     } catch (err: any) {
       showToast('Gagal', err.message || 'Gagal menyiarkan pesan.', 'error');
@@ -381,6 +390,24 @@ export function BroadcastModal({
                 />
               </div>
 
+              {/* Target Balasan (Kepada : [pengirim pesan]) */}
+              {recipientName.trim() && (
+                <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-blue-50/70 border border-blue-200 text-xs">
+                  <div className="min-w-0 truncate">
+                    <span className="font-bold text-blue-900">Kepada : </span>
+                    <span className="font-extrabold text-slate-900">{recipientName}</span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRecipientName('')}
+                    className="p-1 rounded-md text-slate-500 hover:text-slate-800 hover:bg-blue-100 transition-colors cursor-pointer shrink-0"
+                    title="Hapus tujuan balasan"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              )}
+
               {/* Input Pesan */}
               <div>
                 <label className="text-[11px] font-bold text-slate-600 uppercase tracking-wider block mb-1">
@@ -485,8 +512,9 @@ export function BroadcastModal({
                 <div className="space-y-2 max-h-[44vh] overflow-y-auto pr-0.5">
                   {messages.map(item => {
                     const timeStr = safeFormatTime(item.created_at);
-                    const senderName = item.sender_name || item.author_name || 'Pos Logistik';
-                    const messageText = item.message || item.content || '';
+                    const itemSenderName = item.sender_name || item.author_name || 'Pos Logistik';
+                    const rawText = item.message || item.content || '';
+                    const parsed = parseBroadcastMessage(rawText);
 
                     return (
                       <div
@@ -496,7 +524,7 @@ export function BroadcastModal({
                         <div className="flex items-center justify-between gap-1.5 text-[11px]">
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span className="font-bold text-slate-800 truncate">
-                              {senderName}
+                              {itemSenderName}
                             </span>
                             {item.device_info && (
                               <span className="text-[10px] text-slate-400">
@@ -510,7 +538,7 @@ export function BroadcastModal({
                             {isAdmin && onDeleteMessage && (
                               <button
                                 type="button"
-                                onClick={() => handleDeleteSingle(item.id, senderName)}
+                                onClick={() => handleDeleteSingle(item.id, itemSenderName)}
                                 className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 transition-all cursor-pointer"
                                 title="Hapus pesan ini dari database (Admin)"
                               >
@@ -520,8 +548,15 @@ export function BroadcastModal({
                           </div>
                         </div>
 
+                        {parsed.recipient && (
+                          <div className="text-[11px] pb-1 mb-0.5 border-b border-slate-200/80 text-slate-600">
+                            <span className="font-semibold text-slate-500">Kepada : </span>
+                            <span className="font-bold text-slate-900">{parsed.recipient}</span>
+                          </div>
+                        )}
+
                         <p className="text-xs text-slate-700 font-medium m-0 leading-relaxed whitespace-pre-wrap break-words">
-                          {messageText}
+                          {parsed.body}
                         </p>
                       </div>
                     );

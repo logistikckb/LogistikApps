@@ -2,6 +2,7 @@ import { createPortal } from 'react-dom';
 import { Volume2, X, Reply, Check, Radio } from 'lucide-react';
 import { BroadcastMessage } from '../../types';
 import { playBroadcastSound } from '../../utils/broadcastSound';
+import { parseBroadcastMessage } from '../../utils/broadcastFormat';
 
 interface FloatingRobotBroadcastProps {
   broadcast: BroadcastMessage | null;
@@ -39,7 +40,8 @@ export function FloatingRobotBroadcast({
   if (!broadcast || typeof broadcast !== 'object') return null;
 
   const senderName = broadcast.sender_name || broadcast.author_name || 'Pos Logistik';
-  const messageText = broadcast.message || broadcast.content || broadcast.title || '';
+  const rawMessageText = broadcast.message || broadcast.content || broadcast.title || '';
+  const parsedMessage = parseBroadcastMessage(rawMessageText);
   const timeFormatted = safeFormatTime(broadcast.created_at);
 
   if (typeof document === "undefined" || !document.body) return null;
@@ -93,8 +95,16 @@ export function FloatingRobotBroadcast({
 
         {/* Isi Pesan Langsung Terbaca Tanpa Gimmick Animasi / Segel */}
         <div className="p-4 bg-white">
-          <div className="p-3 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 text-sm sm:text-base font-semibold leading-relaxed whitespace-pre-wrap break-words max-h-64 overflow-y-auto">
-            {messageText || '(Pesan kosong)'}
+          <div className="p-3 bg-slate-50 border border-slate-300 rounded-lg text-slate-900 max-h-64 overflow-y-auto">
+            {parsedMessage.recipient && (
+              <div className="pb-2 mb-2 border-b border-slate-200 text-xs sm:text-sm text-slate-600">
+                <span className="font-semibold text-slate-500">Kepada : </span>
+                <span className="font-bold text-slate-900">{parsedMessage.recipient}</span>
+              </div>
+            )}
+            <div className="text-sm sm:text-base font-semibold leading-relaxed whitespace-pre-wrap break-words">
+              {parsedMessage.body || '(Pesan kosong)'}
+            </div>
           </div>
         </div>
 
