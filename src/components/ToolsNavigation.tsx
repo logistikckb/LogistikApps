@@ -132,7 +132,7 @@ export const TOOLS_LIST: ToolItem[] = [
   {
     id: 'menu-monitoring-penyiapan',
     title: 'Monitoring Penyiapan',
-    shortDesc: 'Pemantauan Pergerakan Status Belum Ada Status Menjadi Ada & Tidak dari Data Aktif Penyiapan',
+    shortDesc: 'Monitoring Real-Time Total Last Qty, Belum Ada Status, Ada, Tidak & Beda pada Tabel Penyiapan',
     category: 'Monitoring & Progres',
     icon: Activity,
     isReady: true,
@@ -141,10 +141,9 @@ export const TOOLS_LIST: ToolItem[] = [
     colorBorder: 'border-amber-200',
     colorIcon: 'text-amber-600',
     plannedFeatures: [
-      'Hitung total baris aktif secara langsung dari tabel Penyiapan',
-      'Lacak pergerakan perubahan status dari kosong menjadi Ada dan Tidak',
-      'Ringkasan konversi per Tujuan, Kategori & SLoc tanpa riwayat aktivitas',
-      'Sinkronisasi cloud real-time dengan acuan awal yang dapat disetel ulang'
+      'Sinkronisasi real-time langsung sesuai kondisi data aktif di menu Penyiapan',
+      'Tampilkan total Last Qty dan jumlah baris untuk Belum Ada Status, Ada, Tidak, dan Beda',
+      'Ringkasan agregat per Tujuan, Kategori & SLoc tanpa riwayat aktivitas'
     ]
   },
   {
