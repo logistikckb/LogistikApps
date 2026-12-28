@@ -2540,18 +2540,88 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
               ) : (
                 paginatedList.map((item) => {
                   const isSelected = selectedIds.includes(item.id_cek_fisik);
-                  const isScanned = item.status === 'Ada';
+                  const statusKey = (item.status || '').toLowerCase().trim();
+                  const isAda = statusKey === 'ada';
+                  const isBeda = statusKey === 'beda';
+                  const isTidak = statusKey === 'tidak';
+                  const isScanned = isAda;
+
+                  const rowBgClass = isSelected
+                    ? isAda
+                      ? 'bg-emerald-200/80 hover:bg-emerald-200 font-semibold'
+                      : isBeda
+                      ? 'bg-amber-200/80 hover:bg-amber-200 font-semibold'
+                      : isTidak
+                      ? 'bg-rose-200/80 hover:bg-rose-200 font-semibold'
+                      : 'bg-rose-50/70 hover:bg-rose-100/60'
+                    : isAda
+                    ? 'bg-emerald-100 hover:bg-emerald-200/70'
+                    : isBeda
+                    ? 'bg-amber-100 hover:bg-amber-200/70'
+                    : isTidak
+                    ? 'bg-rose-100 hover:bg-rose-200/70'
+                    : 'hover:bg-slate-50/80';
+
+                  const locationCellClass = isAda
+                    ? 'text-emerald-950 font-bold hover:bg-emerald-200/80 hover:text-emerald-950'
+                    : isBeda
+                    ? 'text-amber-950 font-bold hover:bg-amber-200/80 hover:text-amber-950'
+                    : isTidak
+                    ? 'text-rose-950 font-bold hover:bg-rose-200/80 hover:text-rose-950'
+                    : 'text-slate-700 font-medium hover:bg-rose-50/80 hover:text-rose-700 hover:font-bold';
+
+                  const locationIconClass = isAda
+                    ? 'text-emerald-700 group-hover/loc:text-emerald-900'
+                    : isBeda
+                    ? 'text-amber-700 group-hover/loc:text-amber-900'
+                    : isTidak
+                    ? 'text-rose-700 group-hover/loc:text-rose-900'
+                    : 'text-slate-400 group-hover/loc:text-rose-500';
+
+                  const itemNameClass = isAda
+                    ? 'text-emerald-950 font-black'
+                    : isBeda
+                    ? 'text-amber-950 font-black'
+                    : isTidak
+                    ? 'text-rose-950 font-black'
+                    : 'text-slate-900 font-semibold';
+
+                  const lastQtyClass = isAda
+                    ? 'text-emerald-950'
+                    : isBeda
+                    ? 'text-amber-950'
+                    : isTidak
+                    ? 'text-rose-950'
+                    : 'text-rose-600';
+
+                  const detailTextClass = isAda
+                    ? 'text-emerald-950'
+                    : isBeda
+                    ? 'text-amber-950'
+                    : isTidak
+                    ? 'text-rose-950'
+                    : 'text-slate-700';
+
+                  const detailSubTextClass = isAda
+                    ? 'text-emerald-900'
+                    : isBeda
+                    ? 'text-amber-900'
+                    : isTidak
+                    ? 'text-rose-900'
+                    : 'text-slate-600';
+
+                  const uomTextClass = isAda
+                    ? 'text-emerald-800'
+                    : isBeda
+                    ? 'text-amber-800'
+                    : isTidak
+                    ? 'text-rose-800'
+                    : 'text-slate-500';
 
                   return (
                     <tr
                       key={item.id_cek_fisik}
-                      className={`transition-colors ${
-                        isSelected
-                          ? 'bg-rose-50/40 hover:bg-rose-50/60'
-                          : isScanned
-                          ? 'bg-emerald-50/35 hover:bg-emerald-50/60'
-                          : 'hover:bg-slate-50/80'
-                      }`}
+                      className={`transition-colors ${rowBgClass}`}
                     >
                       {/* Checkbox */}
                       <td className="px-2 py-1 text-center">
@@ -2566,15 +2636,15 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
                       {/* 1. STATUS (Dropdown: Cek, Ada, Beda, Tidak) */}
                       <td className="px-2.5 py-1 whitespace-nowrap">
                         <select
-                          value={item.status === 'Ada' ? 'Ada' : item.status === 'Beda' ? 'Beda' : item.status === 'Tidak' ? 'Tidak' : 'Cek'}
+                          value={isAda ? 'Ada' : isBeda ? 'Beda' : isTidak ? 'Tidak' : 'Cek'}
                           onChange={(e) => handleUpdateStatusInline(item.id_cek_fisik, e.target.value)}
                           className={`px-2 py-0.5 rounded text-xs font-bold border transition-all cursor-pointer focus:outline-none focus:ring-1.5 focus:ring-rose-500 shadow-2xs ${
-                            item.status === 'Ada'
-                              ? 'bg-emerald-50 text-emerald-800 border-emerald-300 hover:bg-emerald-100'
-                              : item.status === 'Beda'
-                              ? 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
-                              : item.status === 'Tidak'
-                              ? 'bg-rose-50 text-rose-800 border-rose-300 hover:bg-rose-100'
+                            isAda
+                              ? 'bg-emerald-200 text-emerald-950 border-emerald-400 hover:bg-emerald-300/70'
+                              : isBeda
+                              ? 'bg-amber-200 text-amber-950 border-amber-400 hover:bg-amber-300/70'
+                              : isTidak
+                              ? 'bg-rose-200 text-rose-950 border-rose-400 hover:bg-rose-300/70'
                               : 'bg-slate-100 text-slate-700 border-slate-300 hover:bg-slate-200'
                           }`}
                         >
@@ -2589,34 +2659,34 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
                       {showLocationColumn && (
                         <td
                           onDoubleClick={() => handleLocationDoubleClick(item.location)}
-                          className="px-2.5 py-1 text-slate-700 whitespace-nowrap font-medium cursor-pointer hover:bg-rose-50/80 hover:text-rose-700 hover:font-bold transition-all select-none group/loc"
+                          className={`px-2.5 py-1 whitespace-nowrap cursor-pointer transition-all select-none group/loc ${locationCellClass}`}
                           title="Double-klik untuk filter otomatis lokasi ini"
                         >
                           <div className="inline-flex items-center gap-1">
-                            <MapPin size={11} className="text-slate-400 group-hover/loc:text-rose-500 transition-colors" />
+                            <MapPin size={11} className={`transition-colors ${locationIconClass}`} />
                             <span>{item.location || '-'}</span>
                           </div>
                         </td>
                       )}
 
                       {/* 3. ITEM NAME */}
-                      <td className="px-2.5 py-1 text-slate-900 font-semibold max-w-xs truncate" title={item.item_name}>
+                      <td className={`px-2.5 py-1 max-w-xs truncate ${itemNameClass}`} title={item.item_name}>
                         {item.item_name}
                       </td>
 
                       {/* 4. LAST QTY */}
-                      <td className="px-2.5 py-1 text-right font-mono font-bold text-rose-600 whitespace-nowrap">
+                      <td className={`px-2.5 py-1 text-right font-mono font-bold whitespace-nowrap ${lastQtyClass}`}>
                         {item.last_qty ?? 0}
                       </td>
 
                       {/* 5. QTY CONVERT */}
-                      <td className="px-2.5 py-1 text-right font-mono font-bold text-slate-700 whitespace-nowrap">
-                        {item.qty_convert ?? 0} <span className="text-[10px] font-normal text-slate-500">{item.uom_convert || 'PCS'}</span>
+                      <td className={`px-2.5 py-1 text-right font-mono font-bold whitespace-nowrap ${detailTextClass}`}>
+                        {item.qty_convert ?? 0} <span className={`text-[10px] font-normal ${uomTextClass}`}>{item.uom_convert || 'PCS'}</span>
                       </td>
 
                       {/* SN / LPN (Klik untuk tampilkan QR Code & tandai Sudah Scan -> Status Ada) */}
                       {showLpnColumn && (
-                        <td className="px-2.5 py-1 font-mono text-slate-700 whitespace-nowrap">
+                        <td className={`px-2.5 py-1 font-mono whitespace-nowrap ${detailTextClass}`}>
                           {item.lpn_serial_number && item.lpn_serial_number.trim() && item.lpn_serial_number.trim() !== '-' ? (
                             <button
                               type="button"
@@ -2631,45 +2701,45 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
                               }
                               className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
                                 isScanned
-                                  ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300 focus-visible:ring-emerald-500'
-                                  : 'bg-slate-100 hover:bg-rose-50 text-slate-800 hover:text-rose-700 border-slate-200 hover:border-rose-300 focus-visible:ring-rose-500'
+                                  ? 'bg-emerald-200/80 hover:bg-emerald-300/70 text-emerald-950 border-emerald-400 focus-visible:ring-emerald-600'
+                                  : 'bg-white/80 hover:bg-rose-50 text-slate-800 hover:text-rose-700 border-slate-300 hover:border-rose-300 focus-visible:ring-rose-500'
                               }`}
                             >
                               {isScanned ? (
-                                <CheckCircle2 size={12} className="text-emerald-600 shrink-0" />
+                                <CheckCircle2 size={12} className="text-emerald-700 shrink-0" />
                               ) : (
                                 <QrCode size={12} className="text-slate-500 shrink-0" />
                               )}
                               <span>{item.lpn_serial_number.trim()}</span>
                               {isScanned && (
-                                <span className="font-sans text-[10px] font-bold text-emerald-700 pl-1.5 ml-0.5 border-l border-emerald-300">
+                                <span className="font-sans text-[10px] font-bold text-emerald-800 pl-1.5 ml-0.5 border-l border-emerald-400">
                                   Sudah Scan
                                 </span>
                               )}
                             </button>
                           ) : (
-                            <span className="text-slate-400">-</span>
+                            <span className={isAda || isBeda || isTidak ? `${uomTextClass}` : 'text-slate-400'}>-</span>
                           )}
                         </td>
                       )}
 
                       {/* 6. BATCH */}
-                      <td className="px-2.5 py-1 font-mono text-slate-700 whitespace-nowrap">
+                      <td className={`px-2.5 py-1 font-mono whitespace-nowrap ${detailTextClass}`}>
                         {item.batch || '-'}
                       </td>
 
                       {/* 7. EXPIRED DATE */}
-                      <td className="px-2.5 py-1 font-mono text-slate-600 whitespace-nowrap">
+                      <td className={`px-2.5 py-1 font-mono whitespace-nowrap ${detailSubTextClass}`}>
                         {item.expired_date || '-'}
                       </td>
 
                       {/* 8. NOTE */}
-                      <td className="px-2.5 py-1 text-slate-600 max-w-xs truncate" title={item.note || '-'}>
+                      <td className={`px-2.5 py-1 max-w-xs truncate ${detailSubTextClass}`} title={item.note || '-'}>
                         {item.note || '-'}
                       </td>
 
                       {/* 9. TUJUAN */}
-                      <td className="px-2.5 py-1 text-slate-600 whitespace-nowrap">
+                      <td className={`px-2.5 py-1 whitespace-nowrap ${detailSubTextClass}`}>
                         {item.tujuan || 'Check Fisik Pemusnahan'}
                       </td>
 
