@@ -193,6 +193,46 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
   const qrCopyTimeoutRef = useRef<number | null>(null);
   const realtimeChannelRef = useRef<any>(null);
 
+  // Track SN / LPN yang sudah diklik / discan (terpisah dari update kolom Status)
+  const SCANNED_LPN_SETTING_KEY = 'cek_fisik_pemusnahan_scanned_lpn_ids_v1';
+  const SCANNED_LPN_STORAGE_KEY = 'ckb_cek_fisik_pemusnahan_scanned_lpn_ids_v1';
+  const [scannedIds, setScannedIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(SCANNED_LPN_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {}
+    return [];
+  });
+  const scannedIdsRef = useRef<string[]>(scannedIds);
+  const hasLocalScanMutationRef = useRef<boolean>(false);
+  const scannedIdsSet = useMemo(() => new Set(scannedIds), [scannedIds]);
+
+  useEffect(() => {
+    scannedIdsRef.current = scannedIds;
+  }, [scannedIds]);
+
+  const persistScannedIds = useCallback((nextIds: string[]) => {
+    hasLocalScanMutationRef.current = true;
+    scannedIdsRef.current = nextIds;
+    setScannedIds(nextIds);
+    try {
+      localStorage.setItem(SCANNED_LPN_STORAGE_KEY, JSON.stringify(nextIds));
+    } catch {}
+    if (isSupabaseConfigured) {
+      saveAppSettingToSupabase(SCANNED_LPN_SETTING_KEY, nextIds, currentUser?.nama || 'Operator').catch(() => {});
+      if (realtimeChannelRef.current) {
+        realtimeChannelRef.current.send({
+          type: 'broadcast',
+          event: 'scan_sync',
+          payload: { scannedIds: nextIds }
+        });
+      }
+    }
+  }, [currentUser?.nama]);
+
   // Autocomplete Master Barang
   const [barangSearchText, setBarangSearchText] = useState('');
   const [isBarangDropdownOpen, setIsBarangDropdownOpen] = useState(false);
@@ -420,6 +460,17 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
     fetchMasterData();
     fetchCekFisikData();
 
+    getAppSettingFromSupabase<string[]>(SCANNED_LPN_SETTING_KEY, []).then((remoteIds) => {
+      if (!hasLocalScanMutationRef.current && Array.isArray(remoteIds)) {
+        const cleanIds = remoteIds.filter((x): x is string => typeof x === 'string');
+        scannedIdsRef.current = cleanIds;
+        setScannedIds(cleanIds);
+        try {
+          localStorage.setItem(SCANNED_LPN_STORAGE_KEY, JSON.stringify(cleanIds));
+        } catch {}
+      }
+    });
+
     if (isSupabaseConfigured) {
       const channel = supabase
         .channel('cek_fisik_pemusnahan_realtime', {
@@ -454,6 +505,15 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
                 : i
             )
           );
+        })
+        .on('broadcast', { event: 'scan_sync' }, ({ payload }) => {
+          if (!payload || !Array.isArray(payload.scannedIds)) return;
+          const cleanIds = payload.scannedIds.filter((x: any): x is string => typeof x === 'string');
+          scannedIdsRef.current = cleanIds;
+          setScannedIds(cleanIds);
+          try {
+            localStorage.setItem(SCANNED_LPN_STORAGE_KEY, JSON.stringify(cleanIds));
+          } catch {}
         })
         .subscribe();
 
@@ -811,13 +871,16 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
     }
   }, [showToast]);
 
-  // Open QR Modal from SN / LPN cell: mark as scanned & automatically set status to 'Ada'
+  // Open QR Modal from SN / LPN cell: mark as scanned ONLY when user clicks SN / LPN cell
   const handleOpenQrModal = useCallback((item: CekFisikPemusnahanItem) => {
     const rawVal = item.lpn_serial_number?.trim();
     if (!rawVal || rawVal === '-') return;
 
-    const alreadyScanned = item.status === 'Ada';
-    const previousStatus = item.status === 'Beda' || item.status === 'Tidak' ? item.status : 'Cek';
+    const alreadyScanned = scannedIdsRef.current.includes(item.id_cek_fisik);
+    const previousStatus =
+      item.status === 'Ada' || item.status === 'Beda' || item.status === 'Tidak'
+        ? item.status
+        : 'Cek';
 
     setQrCopied(false);
     setQrModalWasAlreadyScanned(alreadyScanned);
@@ -829,37 +892,56 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
       setQrModalItem(item);
       showToast(
         'Sudah Pernah Discan',
-        `SN / LPN "${rawVal}" sudah berstatus Ada sebelumnya (cegah double scan)`,
+        `SN / LPN "${rawVal}" sudah ditandai Sudah Scan sebelumnya (cegah double scan)`,
         'warning'
       );
       return;
     }
 
-    // Tandai sudah discan dan ubah status menjadi 'Ada' secara otomatis di database & semua perangkat
-    setQrModalItem({ ...item, status: 'Ada', tanggal_update: nowIso, updated_at: nowIso });
-    handleUpdateStatusInline(item.id_cek_fisik, 'Ada');
-    showToast(
-      'SN / LPN Ditandai Sudah Scan',
-      `Status "${rawVal}" otomatis diperbarui menjadi Ada`,
-      'success'
-    );
-  }, [handleUpdateStatusInline, showToast]);
+    // Tandai Sudah Scan hanya saat user mengklik kolom SN / LPN
+    const nextScannedIds = Array.from(new Set([...scannedIdsRef.current, item.id_cek_fisik]));
+    persistScannedIds(nextScannedIds);
+
+    if (item.status !== 'Ada') {
+      setQrModalItem({ ...item, status: 'Ada', tanggal_update: nowIso, updated_at: nowIso });
+      handleUpdateStatusInline(item.id_cek_fisik, 'Ada');
+      showToast(
+        'SN / LPN Ditandai Sudah Scan',
+        `SN / LPN "${rawVal}" ditandai Sudah Scan & status diperbarui menjadi Ada`,
+        'success'
+      );
+    } else {
+      setQrModalItem(item);
+      showToast(
+        'SN / LPN Ditandai Sudah Scan',
+        `SN / LPN "${rawVal}" berhasil ditandai Sudah Scan`,
+        'success'
+      );
+    }
+  }, [handleUpdateStatusInline, persistScannedIds, showToast]);
 
   // Revert / Cancel scan mark directly from QR modal
   const handleRevertQrScan = useCallback(() => {
     if (!qrModalItem) return;
     const targetId = qrModalItem.id_cek_fisik;
+    const nextScannedIds = scannedIdsRef.current.filter(id => id !== targetId);
+    persistScannedIds(nextScannedIds);
+
     const revertStatus = qrModalWasAlreadyScanned ? 'Cek' : qrModalPrevStatus;
-    handleUpdateStatusInline(targetId, revertStatus);
+    if (qrModalWasAlreadyScanned || qrModalPrevStatus !== 'Ada') {
+      handleUpdateStatusInline(targetId, revertStatus);
+    }
     setQrModalItem(null);
     setQrCopied(false);
     setQrModalWasAlreadyScanned(false);
     showToast(
       'Tanda Scan Dibatalkan',
-      `Status dikembalikan ke "${revertStatus}" dan tanda scan dihapus`,
+      qrModalWasAlreadyScanned || qrModalPrevStatus !== 'Ada'
+        ? `Status dikembalikan ke "${revertStatus}" dan tanda scan dihapus`
+        : 'Tanda Sudah Scan dihapus dari kolom SN / LPN',
       'info'
     );
-  }, [qrModalItem, qrModalWasAlreadyScanned, qrModalPrevStatus, handleUpdateStatusInline, showToast]);
+  }, [qrModalItem, qrModalWasAlreadyScanned, qrModalPrevStatus, handleUpdateStatusInline, persistScannedIds, showToast]);
 
   // Bulk Status Update
   const handleExecuteBulkStatusUpdate = async () => {
@@ -987,7 +1069,11 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
           await supabase.from('data_cek_fisik_pemusnahan').update({ status: newStatus, updated_at: nowIso }).in('id_cek_fisik', selectedIds);
         }
       } else if (bulkSourceAction === 'delete') {
-        setCekFisikList(prev => prev.filter(p => !selectedIds.includes(p.id_cek_fisik)));
+        const deletedSet = new Set(selectedIds);
+        setCekFisikList(prev => prev.filter(p => !deletedSet.has(p.id_cek_fisik)));
+        if (scannedIdsRef.current.some(id => deletedSet.has(id))) {
+          persistScannedIds(scannedIdsRef.current.filter(id => !deletedSet.has(id)));
+        }
         if (isSupabaseConfigured) {
           await supabase.from('data_cek_fisik_pemusnahan').delete().in('id_cek_fisik', selectedIds);
         }
@@ -1015,6 +1101,9 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
 
     setCekFisikList(prev => prev.filter(item => item.id_cek_fisik !== idToDelete));
     setSelectedIds(prev => prev.filter(id => id !== idToDelete));
+    if (scannedIdsRef.current.includes(idToDelete)) {
+      persistScannedIds(scannedIdsRef.current.filter(id => id !== idToDelete));
+    }
     setShowDeleteModal(false);
     setShowDetailModal(false);
     setShowFormModal(false);
@@ -1057,8 +1146,12 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
       type: 'danger',
       onConfirm: async () => {
         const idsToDelete = [...selectedIds];
-        setCekFisikList(prev => prev.filter(item => !idsToDelete.includes(item.id_cek_fisik)));
+        const deletedSet = new Set(idsToDelete);
+        setCekFisikList(prev => prev.filter(item => !deletedSet.has(item.id_cek_fisik)));
         setSelectedIds([]);
+        if (scannedIdsRef.current.some(id => deletedSet.has(id))) {
+          persistScannedIds(scannedIdsRef.current.filter(id => !deletedSet.has(id)));
+        }
 
         if (isSupabaseConfigured) {
           try {
@@ -2544,7 +2637,7 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
                   const isAda = statusKey === 'ada';
                   const isBeda = statusKey === 'beda';
                   const isTidak = statusKey === 'tidak';
-                  const isScanned = isAda;
+                  const isScanned = scannedIdsSet.has(item.id_cek_fisik);
 
                   const rowBgClass = isSelected
                     ? isAda
@@ -2696,8 +2789,8 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
                               }}
                               title={
                                 isScanned
-                                  ? `Sudah discan (Status: Ada) — Klik untuk lihat ulang QR Code: ${item.lpn_serial_number.trim()}`
-                                  : `Belum discan — Klik untuk tampilkan QR Code & ubah status ke Ada: ${item.lpn_serial_number.trim()}`
+                                  ? `Sudah discan — Klik untuk lihat ulang QR Code: ${item.lpn_serial_number.trim()}`
+                                  : `Belum discan — Klik untuk tampilkan QR Code & tandai Sudah Scan: ${item.lpn_serial_number.trim()}`
                               }
                               className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
                                 isScanned
@@ -4167,7 +4260,7 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
                     <div className="min-w-0">
                       <div className="font-bold">Sudah Pernah Discan</div>
                       <p className="text-[11px] text-amber-800 m-0 mt-0.5 leading-snug">
-                        Status item ini sudah <span className="font-bold">Ada</span>. Pastikan tidak terjadi double scan.
+                        SN / LPN item ini sudah ditandai <span className="font-bold">Sudah Scan</span>. Pastikan tidak terjadi double scan.
                       </p>
                     </div>
                   </div>
