@@ -96,6 +96,7 @@ export function BroadcastModal({
   const [messageText, setMessageText] = useState<string>('');
   const [isSending, setIsSending] = useState<boolean>(false);
   const [isDeleting, setIsDeleting] = useState<boolean>(false);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
 
   // Sync sender name when currentUser or modal opens
   useEffect(() => {
@@ -175,7 +176,7 @@ export function BroadcastModal({
           await onClearAll();
           showToast('Riwayat Bersih', 'Seluruh riwayat pesan siaran berhasil dikosongkan.', 'success');
         } catch (e: any) {
-          showToast('Gagal', 'Terjadi kesalahan saat mengosongkan pesan.', 'error');
+          showToast('Gagal', e?.message || 'Terjadi kesalahan saat mengosongkan pesan.', 'error');
         } finally {
           setIsDeleting(false);
         }
@@ -192,11 +193,14 @@ export function BroadcastModal({
       confirmText: 'Hapus Pesan',
       type: 'danger',
       onConfirm: async () => {
+        setDeletingId(id);
         try {
           await onDeleteMessage(id);
           showToast('Terhapus', 'Pesan siaran berhasil dihapus dari database.', 'success');
-        } catch (e) {
-          showToast('Gagal', 'Gagal menghapus pesan.', 'error');
+        } catch (e: any) {
+          showToast('Gagal', e?.message || 'Gagal menghapus pesan dari database.', 'error');
+        } finally {
+          setDeletingId(null);
         }
       }
     });
@@ -538,8 +542,9 @@ export function BroadcastModal({
                             {isAdmin && onDeleteMessage && (
                               <button
                                 type="button"
+                                disabled={deletingId === item.id || isDeleting}
                                 onClick={() => handleDeleteSingle(item.id, itemSenderName)}
-                                className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 transition-all cursor-pointer"
+                                className="p-1 rounded-md text-slate-400 hover:text-red-600 hover:bg-red-50 border border-transparent hover:border-red-200 transition-all cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
                                 title="Hapus pesan ini dari database (Admin)"
                               >
                                 <Trash2 size={12} />

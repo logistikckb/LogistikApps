@@ -405,12 +405,12 @@ export default function App() {
           onDeleteMessage={deleteBroadcastMessage}
           onClearAll={clearAllBroadcasts}
           initialSenderName={replySender}
-          isAdmin={isAdmin}
+          isAdmin={isSuperAdmin}
           notificationPermission={notificationPermission}
           onRequestNotificationPermission={requestNotificationPermission}
           isNotificationSupported={isNotificationSupported}
           isBridgeActive={isBridgeActive}
-          onOpenBridgeSettings={isAdmin ? () => {
+          onOpenBridgeSettings={isSuperAdmin ? () => {
             setDbModalTab('bridge');
             setShowDbModal(true);
           } : undefined}
@@ -418,7 +418,7 @@ export default function App() {
       )}
 
       {/* Database & Cross-App Broadcast Bridge Configuration Modal (Khusus Admin) */}
-      {isAdmin && showDbModal && (
+      {isSuperAdmin && showDbModal && (
         <SupabaseConnectionModal
           isOpen={showDbModal}
           onClose={() => setShowDbModal(false)}

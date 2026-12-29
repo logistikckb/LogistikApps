@@ -206,12 +206,70 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
     }
   }, []);
 
+  const missingTablesRef = useRef<WeakMap<any, Set<string>>>(new WeakMap());
+  const deletedIdsRef = useRef<Map<string, number>>(new Map());
+  const inFlightSendIdsRef = useRef<Set<string>>(new Set());
+
+  const BROADCAST_TABLES = ['broadcast', 'broadcasts', 'broadcast_messages'] as const;
+
+  const BROADCAST_SELECT_MAP: Record<string, string> = {
+    broadcast: 'id, sender_name, author_name, message, content, title, category, priority, device_info, is_pinned, is_active, created_at',
+    broadcasts: 'id, title, content, category, priority, author_name, author_role, is_pinned, is_active, created_at',
+    broadcast_messages: 'id, sender_name, message, category, device_info, created_at'
+  };
+
+  const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+  const isMissingTableError = (error: any): boolean => {
+    if (!error) return false;
+    const msg = String(error.message || '').toLowerCase();
+    const code = String(error.code || '').toUpperCase();
+    return (
+      code === '42P01' ||
+      code === 'PGRST205' ||
+      msg.includes('could not find the table') ||
+      msg.includes('does not exist')
+    );
+  };
+
+  const isInvalidUuidError = (error: any): boolean => {
+    if (!error) return false;
+    const msg = String(error.message || '').toLowerCase();
+    const code = String(error.code || '').toUpperCase();
+    return code === '22P02' || msg.includes('invalid input syntax for type uuid');
+  };
+
+  const markTableMissing = (client: any, tbl: string) => {
+    let set = missingTablesRef.current.get(client);
+    if (!set) {
+      set = new Set();
+      missingTablesRef.current.set(client, set);
+    }
+    set.add(tbl);
+  };
+
+  const isTableMissing = (client: any, tbl: string): boolean => {
+    return Boolean(missingTablesRef.current.get(client)?.has(tbl));
+  };
+
+  const isRecentlyDeleted = (id: string): boolean => {
+    const deletedAt = deletedIdsRef.current.get(id);
+    if (!deletedAt) return false;
+    if (Date.now() - deletedAt > 30000) {
+      deletedIdsRef.current.delete(id);
+      return false;
+    }
+    return true;
+  };
+
   // Cross-tab listener
   useEffect(() => {
     if (!crossTabChannel) return;
     const handleTabMessage = (event: MessageEvent) => {
-      if (event.data && event.data.type === 'INCOMING_BROADCAST') {
+      if (!event.data) return;
+      if (event.data.type === 'INCOMING_BROADCAST') {
         const item = normalizeBroadcast(event.data.payload);
+        if (isRecentlyDeleted(item.id)) return;
         setMessages(prev => {
           if (prev.some(m => m.id === item.id)) return prev;
           return [item, ...prev];
@@ -219,6 +277,14 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
         if (event.data.sessionId !== SESSION_CLIENT_ID) {
           setIncomingBroadcast(item);
         }
+      } else if (event.data.type === 'DELETE_BROADCAST' && event.data.id) {
+        const targetId = String(event.data.id);
+        deletedIdsRef.current.set(targetId, Date.now());
+        setMessages(prev => prev.filter(m => m.id !== targetId));
+        setIncomingBroadcast(prev => (prev?.id === targetId ? null : prev));
+      } else if (event.data.type === 'CLEAR_BROADCASTS') {
+        setMessages([]);
+        setIncomingBroadcast(null);
       }
     };
     crossTabChannel.addEventListener('message', handleTabMessage);
@@ -227,48 +293,42 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  const resolvedTableRef = useRef<WeakMap<any, string>>(new WeakMap());
+  // Helper to fetch broadcasts from all existing broadcast tables on a specific Supabase client
+  const fetchFromClient = async (client: any): Promise<{ items: BroadcastMessage[]; hadSuccess: boolean }> => {
+    if (!client) return { items: [], hadSuccess: false };
+    let hadSuccess = false;
+    const items: BroadcastMessage[] = [];
 
-  const BROADCAST_SELECT_MAP: Record<string, string> = {
-    broadcast: 'id, sender_name, author_name, message, content, title, category, priority, device_info, is_pinned, is_active, created_at',
-    broadcasts: 'id, title, content, category, priority, author_name, author_role, is_pinned, is_active, created_at',
-    broadcast_messages: 'id, sender_name, message, category, device_info, created_at'
-  };
-
-  // Helper to fetch broadcasts from a specific Supabase client (memoizing valid table name)
-  const fetchFromClient = async (client: any): Promise<BroadcastMessage[]> => {
-    if (!client) return [];
-    try {
-      const knownTable = resolvedTableRef.current.get(client);
-      if (knownTable) {
-        const cols = BROADCAST_SELECT_MAP[knownTable] || BROADCAST_SELECT_MAP.broadcast;
-        const { data, error } = await client
-          .from(knownTable)
-          .select(cols)
-          .order('created_at', { ascending: false })
-          .limit(50);
-        if (!error && data) {
-          return data.map(normalizeBroadcast);
-        }
-      }
-
-      const candidateTables = ['broadcast', 'broadcasts', 'broadcast_messages'];
-      for (const tbl of candidateTables) {
+    const tasks = BROADCAST_TABLES.map(async (tbl) => {
+      if (isTableMissing(client, tbl)) return;
+      try {
         const cols = BROADCAST_SELECT_MAP[tbl] || BROADCAST_SELECT_MAP.broadcast;
         const { data, error } = await client
           .from(tbl)
           .select(cols)
           .order('created_at', { ascending: false })
           .limit(50);
-        if (!error && data) {
-          resolvedTableRef.current.set(client, tbl);
-          return data.map(normalizeBroadcast);
+
+        if (error) {
+          if (isMissingTableError(error)) {
+            markTableMissing(client, tbl);
+          }
+          return;
         }
+
+        hadSuccess = true;
+        if (Array.isArray(data)) {
+          data.forEach((row: any) => {
+            items.push(normalizeBroadcast(row));
+          });
+        }
+      } catch (e) {
+        console.warn(`Fetch broadcast error on table ${tbl}:`, e);
       }
-    } catch (e) {
-      console.warn('Fetch broadcast error on client:', e);
-    }
-    return [];
+    });
+
+    await Promise.all(tasks);
+    return { items, hadSuccess };
   };
 
   // Track app start timestamp so polling only alerts for items created after load
@@ -283,7 +343,7 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
     }
 
     try {
-      const fetchTasks = [];
+      const fetchTasks: Array<Promise<{ items: BroadcastMessage[]; hadSuccess: boolean }>> = [];
       if (isSupabaseConfigured) {
         fetchTasks.push(fetchFromClient(supabase));
       }
@@ -292,18 +352,30 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
       }
 
       const results = await Promise.all(fetchTasks);
-      const combined = results.flat();
+      const anySuccess = results.some(r => r.hadSuccess);
+      const combined = results.flatMap(r => r.items);
 
-      if (combined.length > 0) {
-        // Deduplicate by ID
-        const map = new Map<string, BroadcastMessage>();
-        combined.forEach(m => {
-          if (!map.has(m.id)) {
+      if (!anySuccess && combined.length === 0) {
+        initialFetchDoneRef.current = true;
+        return;
+      }
+
+      // Deduplicate by ID and exclude recently deleted items still settling
+      const map = new Map<string, BroadcastMessage>();
+      combined.forEach(m => {
+        if (!isRecentlyDeleted(m.id) && !map.has(m.id)) {
+          map.set(m.id, m);
+        }
+      });
+
+      // Preserve optimistic messages whose DB insert is still in-flight
+      setMessages(prev => {
+        prev.forEach(m => {
+          if (inFlightSendIdsRef.current.has(m.id) && !isRecentlyDeleted(m.id) && !map.has(m.id)) {
             map.set(m.id, m);
           }
         });
 
-        // Sort descending by created_at safely
         const sorted = Array.from(map.values()).sort((a, b) => {
           const timeA = a.created_at ? new Date(a.created_at).getTime() : 0;
           const timeB = b.created_at ? new Date(b.created_at).getTime() : 0;
@@ -315,7 +387,7 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
           sorted.forEach(item => {
             if (!processedMessageIdsRef.current.has(item.id)) {
               const itemTime = item.created_at ? new Date(item.created_at).getTime() : 0;
-              // Only alert if the message was sent around or after this session started (within 5 mins)
+              // Only alert if the message was sent around or after this session started
               if (!isNaN(itemTime) && itemTime >= sessionStartTimeRef.current - 10000) {
                 handleIncomingAlert(item);
               }
@@ -323,9 +395,10 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
           });
         }
 
-        setMessages(sorted);
         sorted.forEach(m => processedMessageIdsRef.current.add(m.id));
-      }
+        return sorted;
+      });
+
       initialFetchDoneRef.current = true;
     } catch (e) {
       console.error('Error fetching broadcast messages from database:', e);
@@ -337,6 +410,25 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
   // Listen to both Supabase Broadcast WebSocket Channels & Postgres Realtime DB tables
   useEffect(() => {
     fetchMessages();
+
+    const handleRealtimeInsert = (raw: any) => {
+      if (!raw) return;
+      const newItem = normalizeBroadcast(raw);
+      if (isRecentlyDeleted(newItem.id)) return;
+      setMessages(prev => (prev.some(m => m.id === newItem.id) ? prev : [newItem, ...prev]));
+      handleIncomingAlert(newItem);
+    };
+
+    const handleRealtimeDelete = (payload: any) => {
+      if (payload.old && payload.old.id) {
+        const targetId = String(payload.old.id);
+        deletedIdsRef.current.set(targetId, Date.now());
+        setMessages(prev => prev.filter(m => m.id !== targetId));
+        setIncomingBroadcast(prev => (prev?.id === targetId ? null : prev));
+      } else {
+        fetchMessages();
+      }
+    };
 
     // 1. Primary Supabase Channel
     let primaryChannel: any = null;
@@ -357,51 +449,27 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
           const rawItem = payload.payload;
           if (!rawItem) return;
           const item = normalizeBroadcast(rawItem);
+          if (isRecentlyDeleted(item.id)) return;
           setMessages(prev => (prev.some(m => m.id === item.id) ? prev : [item, ...prev]));
           handleIncomingAlert(item, rawItem.sessionId);
         })
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcast' }, (payload: any) => {
-          const raw = payload.new;
-          if (!raw) return;
-          const newItem = normalizeBroadcast(raw);
-          setMessages(prev => (prev.some(m => m.id === newItem.id) ? prev : [newItem, ...prev]));
-          handleIncomingAlert(newItem);
+        .on('broadcast', { event: 'delete_broadcast' }, (payload: any) => {
+          const targetId = payload.payload?.id ? String(payload.payload.id) : '';
+          if (!targetId) return;
+          deletedIdsRef.current.set(targetId, Date.now());
+          setMessages(prev => prev.filter(m => m.id !== targetId));
+          setIncomingBroadcast(prev => (prev?.id === targetId ? null : prev));
         })
-        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcast' }, (payload: any) => {
-          if (payload.old && payload.old.id) {
-            setMessages(prev => prev.filter(m => m.id !== String(payload.old.id)));
-          } else {
-            fetchMessages();
-          }
+        .on('broadcast', { event: 'clear_broadcasts' }, () => {
+          setMessages([]);
+          setIncomingBroadcast(null);
         })
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcasts' }, (payload: any) => {
-          const raw = payload.new;
-          if (!raw) return;
-          const newItem = normalizeBroadcast(raw);
-          setMessages(prev => (prev.some(m => m.id === newItem.id) ? prev : [newItem, ...prev]));
-          handleIncomingAlert(newItem);
-        })
-        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcasts' }, (payload: any) => {
-          if (payload.old && payload.old.id) {
-            setMessages(prev => prev.filter(m => m.id !== String(payload.old.id)));
-          } else {
-            fetchMessages();
-          }
-        })
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcast_messages' }, (payload: any) => {
-          const raw = payload.new;
-          if (!raw) return;
-          const newItem = normalizeBroadcast(raw);
-          setMessages(prev => (prev.some(m => m.id === newItem.id) ? prev : [newItem, ...prev]));
-          handleIncomingAlert(newItem);
-        })
-        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcast_messages' }, (payload: any) => {
-          if (payload.old && payload.old.id) {
-            setMessages(prev => prev.filter(m => m.id !== String(payload.old.id)));
-          } else {
-            fetchMessages();
-          }
-        })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcast' }, (payload: any) => handleRealtimeInsert(payload.new))
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcast' }, handleRealtimeDelete)
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcasts' }, (payload: any) => handleRealtimeInsert(payload.new))
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcasts' }, handleRealtimeDelete)
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcast_messages' }, (payload: any) => handleRealtimeInsert(payload.new))
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcast_messages' }, handleRealtimeDelete)
         .subscribe();
     }
 
@@ -424,51 +492,27 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
           const rawItem = payload.payload;
           if (!rawItem) return;
           const item = normalizeBroadcast(rawItem);
+          if (isRecentlyDeleted(item.id)) return;
           setMessages(prev => (prev.some(m => m.id === item.id) ? prev : [item, ...prev]));
           handleIncomingAlert(item, rawItem.sessionId);
         })
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcast' }, (payload: any) => {
-          const raw = payload.new;
-          if (!raw) return;
-          const newItem = normalizeBroadcast(raw);
-          setMessages(prev => (prev.some(m => m.id === newItem.id) ? prev : [newItem, ...prev]));
-          handleIncomingAlert(newItem);
+        .on('broadcast', { event: 'delete_broadcast' }, (payload: any) => {
+          const targetId = payload.payload?.id ? String(payload.payload.id) : '';
+          if (!targetId) return;
+          deletedIdsRef.current.set(targetId, Date.now());
+          setMessages(prev => prev.filter(m => m.id !== targetId));
+          setIncomingBroadcast(prev => (prev?.id === targetId ? null : prev));
         })
-        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcast' }, (payload: any) => {
-          if (payload.old && payload.old.id) {
-            setMessages(prev => prev.filter(m => m.id !== String(payload.old.id)));
-          } else {
-            fetchMessages();
-          }
+        .on('broadcast', { event: 'clear_broadcasts' }, () => {
+          setMessages([]);
+          setIncomingBroadcast(null);
         })
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcasts' }, (payload: any) => {
-          const raw = payload.new;
-          if (!raw) return;
-          const newItem = normalizeBroadcast(raw);
-          setMessages(prev => (prev.some(m => m.id === newItem.id) ? prev : [newItem, ...prev]));
-          handleIncomingAlert(newItem);
-        })
-        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcasts' }, (payload: any) => {
-          if (payload.old && payload.old.id) {
-            setMessages(prev => prev.filter(m => m.id !== String(payload.old.id)));
-          } else {
-            fetchMessages();
-          }
-        })
-        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcast_messages' }, (payload: any) => {
-          const raw = payload.new;
-          if (!raw) return;
-          const newItem = normalizeBroadcast(raw);
-          setMessages(prev => (prev.some(m => m.id === newItem.id) ? prev : [newItem, ...prev]));
-          handleIncomingAlert(newItem);
-        })
-        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcast_messages' }, (payload: any) => {
-          if (payload.old && payload.old.id) {
-            setMessages(prev => prev.filter(m => m.id !== String(payload.old.id)));
-          } else {
-            fetchMessages();
-          }
-        })
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcast' }, (payload: any) => handleRealtimeInsert(payload.new))
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcast' }, handleRealtimeDelete)
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcasts' }, (payload: any) => handleRealtimeInsert(payload.new))
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcasts' }, handleRealtimeDelete)
+        .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'broadcast_messages' }, (payload: any) => handleRealtimeInsert(payload.new))
+        .on('postgres_changes', { event: 'DELETE', schema: 'public', table: 'broadcast_messages' }, handleRealtimeDelete)
         .subscribe();
     }
 
@@ -571,7 +615,7 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
     category?: BroadcastCategory;
     device_info?: string;
   }) => {
-    const tempId = typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : 'bc_' + Date.now();
+    const tempId = generateUUID();
     const category: BroadcastCategory = data.category || 'info';
     const createdAt = new Date().toISOString();
     const cleanSender = data.sender_name.trim() || 'Pos Logistik';
@@ -595,6 +639,7 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
 
     processedMessageIdsRef.current.add(tempId);
     sentMessageFingerprintsRef.current.set(`${cleanSender}:::${cleanMessage}`, Date.now());
+    inFlightSendIdsRef.current.add(tempId);
 
     // 1. Optimistic local update
     setMessages(prev => [broadcastItem, ...prev.filter(m => m.id !== tempId)]);
@@ -622,53 +667,152 @@ export function BroadcastProvider({ children }: { children: React.ReactNode }) {
       dbTasks.push(insertToDatabase(sharedBroadcastSupabase, broadcastItem));
     }
 
-    await Promise.allSettled(dbTasks);
+    try {
+      await Promise.allSettled(dbTasks);
+    } finally {
+      inFlightSendIdsRef.current.delete(tempId);
+    }
 
     return broadcastItem;
   };
 
-  const deleteFromClient = async (client: any, id: string) => {
-    if (!client) return;
-    try {
-      const res1 = await client.from('broadcast').delete().eq('id', id);
-      if (res1.error) {
-        await client.from('broadcasts').delete().eq('id', id);
-        await client.from('broadcast_messages').delete().eq('id', id);
-      }
-    } catch {}
+  const deleteFromClient = async (client: any, id: string): Promise<string[]> => {
+    if (!client) return [];
+    const errors: string[] = [];
+    const isUuid = UUID_REGEX.test(id);
+
+    await Promise.all(
+      BROADCAST_TABLES.map(async (tbl) => {
+        if (isTableMissing(client, tbl)) return;
+        // broadcast_messages uses UUID primary key; skip if ID is not a valid UUID
+        if (tbl === 'broadcast_messages' && !isUuid) return;
+
+        try {
+          const { error } = await client.from(tbl).delete().eq('id', id);
+          if (error) {
+            if (isMissingTableError(error)) {
+              markTableMissing(client, tbl);
+              return;
+            }
+            if (isInvalidUuidError(error)) {
+              return;
+            }
+            errors.push(`${tbl}: ${error.message}`);
+          }
+        } catch (err: any) {
+          errors.push(`${tbl}: ${err?.message || 'Gagal menghapus'}`);
+        }
+      })
+    );
+
+    return errors;
   };
 
   const deleteMessage = async (id: string) => {
-    setMessages(prev => prev.filter(m => m.id !== id));
-    const tasks = [];
-    if (isSupabaseConfigured) tasks.push(deleteFromClient(supabase, id));
-    if (isSharedBroadcastConfigured && sharedBroadcastSupabase) tasks.push(deleteFromClient(sharedBroadcastSupabase, id));
-    await Promise.allSettled(tasks);
-  };
+    const cleanId = String(id || '').trim();
+    if (!cleanId) return;
 
-  const clearAllFromClient = async (client: any) => {
-    if (!client) return;
+    deletedIdsRef.current.set(cleanId, Date.now());
+    setMessages(prev => prev.filter(m => m.id !== cleanId));
+    setIncomingBroadcast(prev => (prev?.id === cleanId ? null : prev));
+
     try {
-      const res1 = await client.from('broadcast').delete().neq('id', '___NON_EXISTENT___');
-      if (res1.error) {
-        await client.from('broadcasts').delete().neq('id', '___NON_EXISTENT___');
-        await client.from('broadcast_messages').delete().neq('id', '___NON_EXISTENT___');
+      if (crossTabChannel) {
+        crossTabChannel.postMessage({ type: 'DELETE_BROADCAST', id: cleanId, sessionId: SESSION_CLIENT_ID });
       }
     } catch {}
+
+    const wsDeletePayload = {
+      type: 'broadcast',
+      event: 'delete_broadcast',
+      payload: { id: cleanId, sessionId: SESSION_CLIENT_ID }
+    };
+    if (activeChannelRef.current) {
+      activeChannelRef.current.send(wsDeletePayload).catch(() => {});
+    }
+    if (sharedActiveChannelRef.current) {
+      sharedActiveChannelRef.current.send(wsDeletePayload).catch(() => {});
+    }
+
+    const tasks: Array<Promise<string[]>> = [];
+    if (isSupabaseConfigured) tasks.push(deleteFromClient(supabase, cleanId));
+    if (isSharedBroadcastConfigured && sharedBroadcastSupabase) tasks.push(deleteFromClient(sharedBroadcastSupabase, cleanId));
+
+    const results = await Promise.all(tasks);
+    const allErrors = results.flat();
+    if (allErrors.length > 0) {
+      await fetchMessages();
+      throw new Error(allErrors[0]);
+    }
+  };
+
+  const clearAllFromClient = async (client: any): Promise<string[]> => {
+    if (!client) return [];
+    const errors: string[] = [];
+
+    await Promise.all(
+      BROADCAST_TABLES.map(async (tbl) => {
+        if (isTableMissing(client, tbl)) return;
+        try {
+          // .not('id', 'is', null) works on both TEXT and UUID primary key columns
+          const { error } = await client.from(tbl).delete().not('id', 'is', null);
+          if (error) {
+            if (isMissingTableError(error)) {
+              markTableMissing(client, tbl);
+              return;
+            }
+            errors.push(`${tbl}: ${error.message}`);
+          }
+        } catch (err: any) {
+          errors.push(`${tbl}: ${err?.message || 'Gagal mengosongkan'}`);
+        }
+      })
+    );
+
+    return errors;
   };
 
   const clearAllMessages = async () => {
-    setMessages([]);
+    setMessages(prev => {
+      prev.forEach(m => deletedIdsRef.current.set(m.id, Date.now()));
+      return [];
+    });
+    setIncomingBroadcast(null);
+
     try {
       localStorage.removeItem(STORAGE_KEY_BROADCAST_CACHE);
     } catch {
       // ignore
     }
 
-    const tasks = [];
+    try {
+      if (crossTabChannel) {
+        crossTabChannel.postMessage({ type: 'CLEAR_BROADCASTS', sessionId: SESSION_CLIENT_ID });
+      }
+    } catch {}
+
+    const wsClearPayload = {
+      type: 'broadcast',
+      event: 'clear_broadcasts',
+      payload: { sessionId: SESSION_CLIENT_ID }
+    };
+    if (activeChannelRef.current) {
+      activeChannelRef.current.send(wsClearPayload).catch(() => {});
+    }
+    if (sharedActiveChannelRef.current) {
+      sharedActiveChannelRef.current.send(wsClearPayload).catch(() => {});
+    }
+
+    const tasks: Array<Promise<string[]>> = [];
     if (isSupabaseConfigured) tasks.push(clearAllFromClient(supabase));
     if (isSharedBroadcastConfigured && sharedBroadcastSupabase) tasks.push(clearAllFromClient(sharedBroadcastSupabase));
-    await Promise.allSettled(tasks);
+
+    const results = await Promise.all(tasks);
+    const allErrors = results.flat();
+    if (allErrors.length > 0) {
+      await fetchMessages();
+      throw new Error(allErrors[0]);
+    }
   };
 
   const dismissIncomingBroadcast = useCallback(() => {
