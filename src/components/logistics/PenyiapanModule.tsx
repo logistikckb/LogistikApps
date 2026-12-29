@@ -237,6 +237,47 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
   const [qrModalWasAlreadyScanned, setQrModalWasAlreadyScanned] = useState<boolean>(false);
   const [qrModalPrevStatus, setQrModalPrevStatus] = useState<string>('');
   const qrCopyTimeoutRef = useRef<number | null>(null);
+  const realtimeChannelRef = useRef<any>(null);
+
+  // Track SN / LPN yang sudah diklik / discan (terpisah dari update kolom Status)
+  const SCANNED_LPN_SETTING_KEY = 'penyiapan_scanned_lpn_ids_v1';
+  const SCANNED_LPN_STORAGE_KEY = 'ckb_penyiapan_scanned_lpn_ids_v1';
+  const [scannedIds, setScannedIds] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(SCANNED_LPN_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === 'string');
+      }
+    } catch {}
+    return [];
+  });
+  const scannedIdsRef = useRef<string[]>(scannedIds);
+  const hasLocalScanMutationRef = useRef<boolean>(false);
+  const scannedIdsSet = useMemo(() => new Set(scannedIds), [scannedIds]);
+
+  useEffect(() => {
+    scannedIdsRef.current = scannedIds;
+  }, [scannedIds]);
+
+  const persistScannedIds = useCallback((nextIds: string[]) => {
+    hasLocalScanMutationRef.current = true;
+    scannedIdsRef.current = nextIds;
+    setScannedIds(nextIds);
+    try {
+      localStorage.setItem(SCANNED_LPN_STORAGE_KEY, JSON.stringify(nextIds));
+    } catch {}
+    if (isSupabaseConfigured) {
+      saveAppSettingToSupabase(SCANNED_LPN_SETTING_KEY, nextIds, currentUser?.nama || 'Operator').catch(() => {});
+      if (realtimeChannelRef.current) {
+        realtimeChannelRef.current.send({
+          type: 'broadcast',
+          event: 'scan_sync',
+          payload: { scannedIds: nextIds }
+        });
+      }
+    }
+  }, [currentUser?.nama]);
 
   // Generate QR Code dynamically when LPN / Serial Number changes
   useEffect(() => {
@@ -670,10 +711,23 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
     fetchMasterData();
     fetchPenyiapanData();
 
+    getAppSettingFromSupabase<string[]>(SCANNED_LPN_SETTING_KEY, []).then((remoteIds) => {
+      if (!hasLocalScanMutationRef.current && Array.isArray(remoteIds)) {
+        const cleanIds = remoteIds.filter((x): x is string => typeof x === 'string');
+        scannedIdsRef.current = cleanIds;
+        setScannedIds(cleanIds);
+        try {
+          localStorage.setItem(SCANNED_LPN_STORAGE_KEY, JSON.stringify(cleanIds));
+        } catch {}
+      }
+    });
+
     // Supabase Realtime channel (in-place updates to guarantee sync across devices)
     if (isSupabaseConfigured) {
       const channel = supabase
-        .channel('penyiapan_realtime_channel')
+        .channel('penyiapan_realtime_channel', {
+          config: { broadcast: { self: false } }
+        })
         .on('postgres_changes', { event: '*', schema: 'public', table: 'data_penyiapan' }, (payload: any) => {
           // If currently performing bulk import, suppress realtime updates to avoid screen flickering & high load
           if (isImportingRef.current) return;
@@ -705,9 +759,21 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
             fetchPenyiapanData(true);
           }
         })
+        .on('broadcast', { event: 'scan_sync' }, ({ payload }) => {
+          if (!payload || !Array.isArray(payload.scannedIds)) return;
+          const cleanIds = payload.scannedIds.filter((x: any): x is string => typeof x === 'string');
+          scannedIdsRef.current = cleanIds;
+          setScannedIds(cleanIds);
+          try {
+            localStorage.setItem(SCANNED_LPN_STORAGE_KEY, JSON.stringify(cleanIds));
+          } catch {}
+        })
         .subscribe();
 
+      realtimeChannelRef.current = channel;
+
       return () => {
+        realtimeChannelRef.current = null;
         supabase.removeChannel(channel);
       };
     }
@@ -1605,6 +1671,9 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
     const idToDelete = selectedItem.id_penyiapan;
 
     setPenyiapanList(prev => prev.filter(item => item.id_penyiapan !== idToDelete));
+    if (scannedIdsRef.current.includes(idToDelete)) {
+      persistScannedIds(scannedIdsRef.current.filter(id => id !== idToDelete));
+    }
     setShowDeleteModal(false);
     showToast('Terhapus', `Data penyiapan ${idToDelete} berhasil dihapus`, 'info');
 
@@ -1862,7 +1931,7 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
     const rawVal = item.lpn_serial_number?.trim();
     if (!rawVal || rawVal === '-') return;
 
-    const alreadyScanned = (item.status || '').trim().toLowerCase() === 'ada';
+    const alreadyScanned = scannedIdsRef.current.includes(item.id_penyiapan);
     const previousStatus = item.status || '';
 
     setQrCopied(false);
@@ -1873,37 +1942,60 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
       setQrModalItem(item);
       showToast(
         'Sudah Pernah Discan',
-        `SN / LPN "${rawVal}" sudah berstatus Ada sebelumnya (cegah double scan)`,
+        `SN / LPN "${rawVal}" sudah ditandai Sudah Scan sebelumnya (cegah double scan)`,
         'warning'
       );
       return;
     }
 
+    // Tandai Sudah Scan hanya saat user mengklik kolom SN / LPN
+    const nextScannedIds = Array.from(new Set([...scannedIdsRef.current, item.id_penyiapan]));
+    persistScannedIds(nextScannedIds);
+
     const nowIso = new Date().toISOString();
-    setQrModalItem({ ...item, status: 'Ada', updated_at: nowIso });
-    handleUpdateStatus(item, 'Ada');
-    showToast(
-      'SN / LPN Ditandai Sudah Scan',
-      `Status "${rawVal}" otomatis diperbarui menjadi Ada`,
-      'success'
-    );
+    const isAlreadyAda = (item.status || '').trim().toLowerCase() === 'ada';
+    if (!isAlreadyAda) {
+      setQrModalItem({ ...item, status: 'Ada', updated_at: nowIso });
+      handleUpdateStatus(item, 'Ada');
+      showToast(
+        'SN / LPN Ditandai Sudah Scan',
+        `SN / LPN "${rawVal}" ditandai Sudah Scan & status diperbarui menjadi Ada`,
+        'success'
+      );
+    } else {
+      setQrModalItem(item);
+      showToast(
+        'SN / LPN Ditandai Sudah Scan',
+        `SN / LPN "${rawVal}" berhasil ditandai Sudah Scan`,
+        'success'
+      );
+    }
   };
 
   const handleRevertQrScan = () => {
     if (!qrModalItem) return;
+    const targetId = qrModalItem.id_penyiapan;
+    const nextScannedIds = scannedIdsRef.current.filter(id => id !== targetId);
+    persistScannedIds(nextScannedIds);
+
     const revertStatus = qrModalWasAlreadyScanned ? '' : qrModalPrevStatus;
-    handleUpdateStatus(qrModalItem, revertStatus);
+    const prevWasAda = qrModalPrevStatus.trim().toLowerCase() === 'ada';
+    if (qrModalWasAlreadyScanned || !prevWasAda) {
+      handleUpdateStatus(qrModalItem, revertStatus);
+    }
     setQrModalItem(null);
     setQrCopied(false);
     setQrModalWasAlreadyScanned(false);
     showToast(
       'Tanda Scan Dibatalkan',
-      `Status dikembalikan ke "${revertStatus || 'Belum Ada Status'}" dan tanda scan dihapus`,
+      qrModalWasAlreadyScanned || !prevWasAda
+        ? `Status dikembalikan ke "${revertStatus || 'Belum Ada Status'}" dan tanda scan dihapus`
+        : 'Tanda Sudah Scan dihapus dari kolom SN / LPN',
       'info'
     );
   };
 
-  // Scan LPN from Camera / Barcode Pistol / Image -> Find LPN items & automatically set status to 'Ada'
+  // Scan LPN from Camera / Barcode Pistol / Image -> Find LPN items & mark Sudah Scan + set status to 'Ada'
   const handleScanMatchedLpn = useCallback(
     async (rawText: string, matchedItems: PenyiapanItem[]): Promise<WmsLpnScanOutcome<PenyiapanItem>> => {
       const displayQuery = matchedItems[0]?.lpn_serial_number?.trim() || rawText.trim();
@@ -1919,22 +2011,30 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
         };
       }
 
+      const itemsToMarkScan = matchedItems.filter(item => !scannedIdsRef.current.includes(item.id_penyiapan));
       const itemsToUpdate = matchedItems.filter(item => (item.status || '').trim().toLowerCase() !== 'ada');
-      const alreadyAdaCount = matchedItems.length - itemsToUpdate.length;
+      const alreadyScannedCount = matchedItems.length - itemsToMarkScan.length;
 
-      if (itemsToUpdate.length === 0) {
+      if (itemsToMarkScan.length === 0 && itemsToUpdate.length === 0) {
         showToast(
           'Sudah Pernah Discan',
-          `SN / LPN "${displayQuery}" sudah berstatus Ada (${alreadyAdaCount} item).`,
+          `SN / LPN "${displayQuery}" sudah ditandai Sudah Scan (${alreadyScannedCount} item).`,
           'warning'
         );
         return {
           updatedCount: 0,
-          alreadyAdaCount,
+          alreadyAdaCount: alreadyScannedCount,
           updatedIds: [],
           matchedItems,
           query: displayQuery
         };
+      }
+
+      if (itemsToMarkScan.length > 0) {
+        const nextScannedIds = Array.from(
+          new Set([...scannedIdsRef.current, ...itemsToMarkScan.map(item => item.id_penyiapan)])
+        );
+        persistScannedIds(nextScannedIds);
       }
 
       const nowIso = new Date().toISOString();
@@ -1942,36 +2042,38 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
       const idsToUpdate = itemsToUpdate.map(item => item.id_penyiapan);
       const idSet = new Set(idsToUpdate);
 
-      setPenyiapanList(prev =>
-        prev.map(item =>
-          idSet.has(item.id_penyiapan)
-            ? { ...item, status: 'Ada', tanggal_update: nowIso, updated_at: nowIso, user_input: operatorName }
-            : item
-        )
-      );
+      if (idsToUpdate.length > 0) {
+        setPenyiapanList(prev =>
+          prev.map(item =>
+            idSet.has(item.id_penyiapan)
+              ? { ...item, status: 'Ada', tanggal_update: nowIso, updated_at: nowIso, user_input: operatorName }
+              : item
+          )
+        );
 
-      if (isSupabaseConfigured) {
-        try {
-          let { error } = await supabase
-            .from('data_penyiapan')
-            .update({ status: 'Ada', tanggal_update: nowIso, updated_at: nowIso, user_input: operatorName })
-            .in('id_penyiapan', idsToUpdate);
-
-          if (error) {
-            const retry = await supabase
+        if (isSupabaseConfigured) {
+          try {
+            let { error } = await supabase
               .from('data_penyiapan')
-              .update({ status: 'Ada', updated_at: nowIso })
+              .update({ status: 'Ada', tanggal_update: nowIso, updated_at: nowIso, user_input: operatorName })
               .in('id_penyiapan', idsToUpdate);
-            error = retry.error;
-          }
 
-          if (error) {
-            console.error('Error updating scanned LPN status in penyiapan:', error);
-            showToast('Gagal Sinkron Database', `Status lokal diubah ke Ada, namun gagal simpan ke server: ${error.message}`, 'warning');
+            if (error) {
+              const retry = await supabase
+                .from('data_penyiapan')
+                .update({ status: 'Ada', updated_at: nowIso })
+                .in('id_penyiapan', idsToUpdate);
+              error = retry.error;
+            }
+
+            if (error) {
+              console.error('Error updating scanned LPN status in penyiapan:', error);
+              showToast('Gagal Sinkron Database', `Status lokal diubah ke Ada, namun gagal simpan ke server: ${error.message}`, 'warning');
+            }
+          } catch (err: any) {
+            console.error('Error syncing scanned LPN in penyiapan:', err);
+            showToast('Gagal Sinkron Database', err?.message || 'Koneksi ke server bermasalah', 'warning');
           }
-        } catch (err: any) {
-          console.error('Error syncing scanned LPN in penyiapan:', err);
-          showToast('Gagal Sinkron Database', err?.message || 'Koneksi ke server bermasalah', 'warning');
         }
       }
 
@@ -1981,21 +2083,22 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
           : item
       );
 
+      const affectedCount = Math.max(itemsToMarkScan.length, itemsToUpdate.length);
       showToast(
         'Scan LPN Berhasil',
-        `${itemsToUpdate.length} item LPN "${displayQuery}" otomatis diubah ke status Ada`,
+        `${affectedCount} item LPN "${displayQuery}" ditandai Sudah Scan & status Ada`,
         'success'
       );
 
       return {
-        updatedCount: itemsToUpdate.length,
-        alreadyAdaCount,
-        updatedIds: idsToUpdate,
+        updatedCount: affectedCount,
+        alreadyAdaCount: alreadyScannedCount,
+        updatedIds: Array.from(new Set([...idsToUpdate, ...itemsToMarkScan.map(i => i.id_penyiapan)])),
         matchedItems: updatedMatchedItems,
         query: displayQuery
       };
     },
-    [currentUser?.nama, showToast]
+    [currentUser?.nama, persistScannedIds, showToast]
   );
 
   // Inline Cell Update directly from Table in Penyiapan (Location, Qty, Expired Date, Note, Batch, etc.)
@@ -2310,7 +2413,11 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
           }
         }
       } else if (bulkSourceAction === 'delete' && isSuperAdmin) {
-        setPenyiapanList(prev => prev.filter(p => !selectedIds.includes(p.id_penyiapan)));
+        const deletedSet = new Set(selectedIds);
+        setPenyiapanList(prev => prev.filter(p => !deletedSet.has(p.id_penyiapan)));
+        if (scannedIdsRef.current.some(id => deletedSet.has(id))) {
+          persistScannedIds(scannedIdsRef.current.filter(id => !deletedSet.has(id)));
+        }
 
         if (isSupabaseConfigured) {
           const idChunks = chunkArray(selectedIds, 50);
@@ -2364,6 +2471,9 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
 
         setPenyiapanList(prev => prev.filter(item => !idSet.has(item.id_penyiapan)));
         setSelectedIds([]);
+        if (scannedIdsRef.current.some(id => idSet.has(id))) {
+          persistScannedIds(scannedIdsRef.current.filter(id => !idSet.has(id)));
+        }
 
         if (isSupabaseConfigured) {
           try {
@@ -2426,6 +2536,9 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
         }
         setPenyiapanList([]);
         setSelectedIds([]);
+        if (scannedIdsRef.current.length > 0) {
+          persistScannedIds([]);
+        }
         localStorage.removeItem('penyiapan_cache_v1');
         showToast('Terhapus', 'Semua data penyiapan berhasil dibersihkan dari database', 'success');
       }
@@ -4673,10 +4786,11 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
                         </div>
                       </td>
 
-                      {/* SN / LPN (Klik untuk tampilkan QR Code & tandai Sudah Scan -> Status Ada) */}
+                      {/* SN / LPN (Klik untuk tampilkan QR Code & tandai Sudah Scan) */}
                       {showLpnColumn && (() => {
                         const lpnTrimmed = item.lpn_serial_number?.trim() || '';
                         const hasLpn = Boolean(lpnTrimmed && lpnTrimmed !== '-');
+                        const isScanned = scannedIdsSet.has(item.id_penyiapan);
                         return (
                           <td
                             className="px-2.5 py-1.5 font-mono text-slate-700 whitespace-nowrap"
@@ -4690,23 +4804,23 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
                                   handleOpenQrModal(item);
                                 }}
                                 title={
-                                  isAda
-                                    ? `Sudah discan (Status: Ada) — Klik untuk lihat ulang QR Code: ${lpnTrimmed}`
-                                    : `Belum discan — Klik untuk tampilkan QR Code & ubah status ke Ada: ${lpnTrimmed}`
+                                  isScanned
+                                    ? `Sudah discan — Klik untuk lihat ulang QR Code: ${lpnTrimmed}`
+                                    : `Belum discan — Klik untuk tampilkan QR Code & tandai Sudah Scan: ${lpnTrimmed}`
                                 }
                                 className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded font-semibold border transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 ${
-                                  isAda
+                                  isScanned
                                     ? 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border-emerald-300 focus-visible:ring-emerald-500'
                                     : 'bg-slate-100 hover:bg-cyan-50 text-slate-800 hover:text-cyan-800 border-slate-200 hover:border-cyan-300 focus-visible:ring-cyan-500'
                                 }`}
                               >
-                                {isAda ? (
+                                {isScanned ? (
                                   <CheckCircle2 size={12} className="text-emerald-600 shrink-0" />
                                 ) : (
                                   <QrCode size={12} className="text-slate-500 shrink-0" />
                                 )}
                                 <span>{lpnTrimmed}</span>
-                                {isAda && (
+                                {isScanned && (
                                   <span className="font-sans text-[10px] font-bold text-emerald-700 pl-1.5 ml-0.5 border-l border-emerald-300">
                                     Sudah Scan
                                   </span>
@@ -7111,7 +7225,7 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
                       <div className="min-w-0">
                         <div className="font-bold">Sudah Pernah Discan</div>
                         <p className="text-[11px] text-amber-800 m-0 mt-0.5 leading-snug">
-                          Status item ini sudah <span className="font-bold">Ada</span>. Pastikan tidak terjadi double scan.
+                          SN / LPN item ini sudah ditandai <span className="font-bold">Sudah Scan</span>. Pastikan tidak terjadi double scan.
                         </p>
                       </div>
                     </div>
