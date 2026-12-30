@@ -4539,20 +4539,6 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
                     )}
                   </div>
                 </th>
-                <th onClick={() => handleSort('qty_convert')} className={`px-2.5 py-1.5 text-right cursor-pointer hover:bg-slate-200/80 transition-colors ${sortField === 'qty_convert' ? 'bg-blue-100/80 text-blue-950 font-black' : ''}`}>
-                  <div className="flex items-center justify-end gap-1">
-                    <span>Qty Convert</span>
-                    {sortField === 'qty_convert' ? (
-                      sortOrder === 'asc' ? (
-                        <ArrowUp size={12} className="text-blue-900 font-black" />
-                      ) : (
-                        <ArrowDown size={12} className="text-blue-900 font-black" />
-                      )
-                    ) : (
-                      <ArrowUpDown size={11} className="text-slate-400" />
-                    )}
-                  </div>
-                </th>
                 {showLpnColumn && (
                   <th onClick={() => handleSort('lpn_serial_number')} className={`px-2.5 py-1.5 cursor-pointer hover:bg-slate-200/80 transition-colors ${sortField === 'lpn_serial_number' ? 'bg-cyan-50/80 text-cyan-950 font-black' : ''}`}>
                     <div className="flex items-center gap-1">
@@ -4630,7 +4616,7 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
             <tbody className="divide-y divide-slate-200/70">
               {isLoading && penyiapanList.length === 0 ? (
                 <tr>
-                  <td colSpan={(isLocationFiltered ? 9 : 10) + (showLpnColumn ? 1 : 0)} className="p-6 text-center text-slate-500 font-bold">
+                  <td colSpan={(isLocationFiltered ? 8 : 9) + (showLpnColumn ? 1 : 0)} className="p-6 text-center text-slate-500 font-bold">
                     <div className="flex items-center justify-center gap-2">
                       <RefreshCw size={16} className="animate-spin text-blue-900" />
                       <span>Memuat data penyiapan dari database...</span>
@@ -4639,7 +4625,7 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
                 </tr>
               ) : paginatedData.length === 0 ? (
                 <tr>
-                  <td colSpan={(isLocationFiltered ? 9 : 10) + (showLpnColumn ? 1 : 0)} className="p-6 text-center text-slate-500">
+                  <td colSpan={(isLocationFiltered ? 8 : 9) + (showLpnColumn ? 1 : 0)} className="p-6 text-center text-slate-500">
                     <div className="flex flex-col items-center justify-center gap-1.5">
                       <Boxes size={28} className="text-slate-300" />
                       <span className="font-extrabold text-slate-700 text-xs">Belum Ada Data Penyiapan</span>
@@ -4772,18 +4758,6 @@ export function PenyiapanModule({ onNavigateToPemusnahan, onNavigateToIncoming, 
                         <span className="font-mono font-black text-emerald-800 bg-emerald-50/70 px-2 py-0.5 rounded border border-emerald-200/60 text-xs inline-block">
                           {Number(item.last_qty || 0).toLocaleString('id-ID')}
                         </span>
-                      </td>
-
-                      {/* Qty Convert */}
-                      <td className="px-2.5 py-1.5 text-right min-w-[85px]">
-                        <div className="inline-flex items-center gap-1 bg-blue-50/80 px-2 py-0.5 rounded border border-blue-200/60">
-                          <span className="font-mono font-black text-blue-900 text-xs">
-                            {Number(item.qty_convert ?? item.last_qty ?? 0).toLocaleString('id-ID')}
-                          </span>
-                          <span className="text-[10px] font-bold text-blue-700 uppercase">
-                            {item.uom_convert || 'PCS'}
-                          </span>
-                        </div>
                       </td>
 
                       {/* SN / LPN (Klik untuk tampilkan QR Code & tandai Sudah Scan) */}

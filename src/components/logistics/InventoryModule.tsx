@@ -2100,21 +2100,6 @@ export function InventoryModule({
                   </div>
                 </th>
 
-                {/* Qty Convert Column */}
-                <th 
-                  onClick={() => handleSort('qty_convert')} 
-                  className={`px-2.5 py-1.5 text-right cursor-pointer hover:bg-slate-200/80 transition-colors ${sortField === 'qty_convert' ? 'bg-teal-50 text-teal-950 font-black' : ''}`}
-                >
-                  <div className="flex items-center justify-end gap-1">
-                    <span>Qty Convert</span>
-                    {sortField === 'qty_convert' ? (
-                      sortOrder === 'asc' ? <ArrowUp size={12} className="text-teal-700 font-black" /> : <ArrowDown size={12} className="text-teal-700 font-black" />
-                    ) : (
-                      <ArrowUpDown size={11} className="text-slate-400" />
-                    )}
-                  </div>
-                </th>
-
                 {/* Standard Mode Only: SN/LPN, Batch & Expired Date */}
                 {viewMode === 'standard' && (
                   <>
@@ -2207,8 +2192,8 @@ export function InventoryModule({
                   <td
                     colSpan={
                       viewMode === 'stock_opname'
-                        ? (showLocationColumn ? 8 : 7)
-                        : 10 + (showLocationColumn ? 1 : 0) + (showLpnColumn ? 1 : 0)
+                        ? (showLocationColumn ? 7 : 6)
+                        : 9 + (showLocationColumn ? 1 : 0) + (showLpnColumn ? 1 : 0)
                     }
                     className="p-8 text-center text-slate-500 font-bold"
                   >
@@ -2223,8 +2208,8 @@ export function InventoryModule({
                   <td
                     colSpan={
                       viewMode === 'stock_opname'
-                        ? (showLocationColumn ? 8 : 7)
-                        : 10 + (showLocationColumn ? 1 : 0) + (showLpnColumn ? 1 : 0)
+                        ? (showLocationColumn ? 7 : 6)
+                        : 9 + (showLocationColumn ? 1 : 0) + (showLpnColumn ? 1 : 0)
                     }
                     className="p-8 text-center text-slate-500"
                   >
@@ -2369,18 +2354,6 @@ export function InventoryModule({
                         <span className="font-mono font-black text-emerald-900 bg-emerald-50/70 px-2 py-0.5 rounded border border-emerald-200/60 text-xs inline-block">
                           {Number(row.last_qty || 0).toLocaleString('id-ID')}
                         </span>
-                      </td>
-
-                      {/* Qty Convert */}
-                      <td className="px-2.5 py-1.5 text-right min-w-[85px]">
-                        <div className="inline-flex items-center gap-1 bg-teal-50/80 px-2 py-0.5 rounded border border-teal-200/60">
-                          <span className="font-mono font-black text-teal-900 text-xs">
-                            {Number(row.qty_convert ?? row.last_qty ?? 0).toLocaleString('id-ID')}
-                          </span>
-                          <span className="text-[10px] font-bold text-teal-700 uppercase">
-                            {row.uom_convert || 'PCS'}
-                          </span>
-                        </div>
                       </td>
 
                       {/* Standard Mode Only: SN/LPN, Batch & Expired Date */}

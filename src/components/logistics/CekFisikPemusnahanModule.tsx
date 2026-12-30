@@ -2539,20 +2539,6 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
                     )}
                   </div>
                 </th>
-                <th
-                  onClick={() => handleSortColumn('qty_convert')}
-                  className="px-2.5 py-1.5 whitespace-nowrap text-right cursor-pointer hover:bg-slate-700 transition-colors"
-                  title="Klik untuk sort Qty Convert"
-                >
-                  <div className="flex items-center justify-end gap-1">
-                    <span>QTY CONVERT</span>
-                    {sortField === 'qty_convert' ? (
-                      sortOrder === 'asc' ? <ArrowUp size={12} className="text-rose-400" /> : <ArrowDown size={12} className="text-rose-400" />
-                    ) : (
-                      <ArrowUpDown size={11} className="text-slate-500 opacity-60" />
-                    )}
-                  </div>
-                </th>
                 {showLpnColumn && (
                   <th
                     onClick={() => handleSortColumn('lpn_serial_number')}
@@ -2618,14 +2604,14 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
             <tbody className="divide-y divide-slate-100 font-medium">
               {isLoading ? (
                 <tr>
-                  <td colSpan={10 + (showLocationColumn ? 1 : 0) + (showLpnColumn ? 1 : 0)} className="p-8 text-center text-slate-400">
+                  <td colSpan={9 + (showLocationColumn ? 1 : 0) + (showLpnColumn ? 1 : 0)} className="p-8 text-center text-slate-400">
                     <RefreshCw size={24} className="animate-spin mx-auto text-rose-600 mb-2" />
                     Memuat data cek fisik...
                   </td>
                 </tr>
               ) : paginatedList.length === 0 ? (
                 <tr>
-                  <td colSpan={10 + (showLocationColumn ? 1 : 0) + (showLpnColumn ? 1 : 0)} className="p-8 text-center text-slate-400">
+                  <td colSpan={9 + (showLocationColumn ? 1 : 0) + (showLpnColumn ? 1 : 0)} className="p-8 text-center text-slate-400">
                     <Boxes size={32} className="mx-auto text-slate-300 mb-2" />
                     Belum ada data cek fisik.
                   </td>
@@ -2770,11 +2756,6 @@ export function CekFisikPemusnahanModule({ onNavigateToPemusnahanFinal, onDataTr
                       {/* 4. LAST QTY */}
                       <td className={`px-2.5 py-1 text-right font-mono font-bold whitespace-nowrap ${lastQtyClass}`}>
                         {item.last_qty ?? 0}
-                      </td>
-
-                      {/* 5. QTY CONVERT */}
-                      <td className={`px-2.5 py-1 text-right font-mono font-bold whitespace-nowrap ${detailTextClass}`}>
-                        {item.qty_convert ?? 0} <span className={`text-[10px] font-normal ${uomTextClass}`}>{item.uom_convert || 'PCS'}</span>
                       </td>
 
                       {/* SN / LPN (Klik untuk tampilkan QR Code & tandai Sudah Scan -> Status Ada) */}
